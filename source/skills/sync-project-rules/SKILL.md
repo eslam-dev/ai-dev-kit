@@ -16,9 +16,9 @@ Run automatically after meaningful source changes and before task completion.
    ```
 2. Read changed and related entries from:
    - `.ai/project-index/manifest.json` (which files changed)
-   - relevant `.ai/project-index/DOMAINS/*.md`
-   - grep single lines from `.ai/project-index/SYMBOLS.jsonl` for the changed files' symbols
-   - on demand: `ROUTES.md`, `RELATIONS.md`, `FILES.md`
+   - `ai-dev query file <path>` for each changed file (symbols, routes, relations, tables, tests)
+   - `ai-dev query feature <Entity>` or `ai-dev query domain <name>` for the area it belongs to
+   - on demand: `ROUTES.md`, `SCHEMA.md`, `FRAMEWORK.md`
 3. Ensure `.ai/rules/` has the standard category structure.
 4. Match affected concepts to existing rule files by scope and content.
 5. Update the smallest relevant rules.

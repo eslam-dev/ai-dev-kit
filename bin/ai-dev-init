@@ -192,60 +192,67 @@ adapter_body() {  # $1=editor name
       cat <<'EOF'
 # Project Intelligence First
 
-Before broad searching or reading, run `ai-dev .`.
+`AGENTS.md` holds the project card (stack, business features, entry points) — read it instead of exploring. The index refreshes itself on every `ai-dev query`.
 
-Locate work tiered — stop as soon as you know where to work:
-1. `ai-dev query <symbol|route|file|domain> <term>` — exact lookups in a few lines.
-2. `.ai/project-index/PROJECT_MAP.md` — stack, domains, entry points, key files.
-3. The one relevant `.ai/project-index/DOMAINS/<domain>.md`.
-4. On demand only: `ROUTES.md`, `SCHEMA.md`, `FRAMEWORK.md`, `RELATIONS.md`, `FILES.md`.
+Locate work — stop as soon as you know where to work:
+1. `ai-dev query find "<task>"` — the files and line ranges the task touches; read only those. `WEAK MATCH` means rephrase with the card's words.
+2. `ai-dev query feature <Entity>` (one entity's files), `api <Class>` (signatures), `snippet <Class::method>` (one method's lines), `impact <Class::method>` (callers, routes, tests).
+3. `ai-dev query rules <path>` — the `.ai/rules/` files that apply to the file you are editing.
 
-Open only the smallest relevant set of real files. Verify security, payments, authorization, and migration logic directly in source. Refresh the index after code changes (`ai-dev .`).
+Open only the smallest relevant set of real files. Verify security, payments, authorization, and migration logic directly in source. Run `ai-dev verify` before reporting a change complete.
+EOF
+      ;;
+    claude)
+      # `@AGENTS.md` is a Claude Code memory import: the protocol and the
+      # project card load with the session instead of costing a file read.
+      cat <<'EOF'
+# Project AI Workflow
+
+@AGENTS.md
+
+`AGENTS.md` (imported above) is the canonical protocol: the project card, `ai-dev query` lookups (`find "<task>"` first), and the `ai-dev verify` completion gate. Project rules live in `.ai/rules/` — run `ai-dev query rules <path>` and read only the files it lists.
 EOF
       ;;
     specify)
       cat <<'EOF'
 # Project Index Integration
 
-Specifications, plans, and tasks must consult `.ai/project-index/` (the canonical project map). Follow `AGENTS.md` at the repository root: run `ai-dev .` first, use `ai-dev query` and tiered index reads, reference exact file paths and symbols, mark inferred information as inferred, and verify sensitive flows against current source.
+Specifications, plans, and tasks must consult the project index. Follow `AGENTS.md` at the repository root: start from its project card, use `ai-dev query find|feature|api|impact` instead of reading files, reference exact file paths and symbols, mark inferred information as inferred, and verify sensitive flows against current source.
 EOF
       ;;
     *)
       cat <<'EOF'
 # Project AI Workflow
 
-At the start of every task, run `ai-dev .`, then read and follow `AGENTS.md` — the canonical index-first instructions (`ai-dev query` lookups, tiered reads of `.ai/project-index/`).
+Read and follow `AGENTS.md` — the canonical protocol: the project card (stack, business features, entry points), `ai-dev query` lookups (`find "<task>"` first), and the `ai-dev verify` completion gate. The index refreshes itself; there is no manual rebuild step.
 
-Project rules live in `.ai/rules/` — one shared set for every editor, not a per-editor copy. Read `.ai/rules/00-core/` before starting, then only the topical directories matching what you touch (`10-laravel/`, `20-database/`, `40-security/`, `60-testing/`, `65-domain/<domain>/`, …).
+Project rules live in `.ai/rules/` — one shared set for every editor, not a per-editor copy. Run `ai-dev query rules <path>` and read only the files it lists.
 EOF
       ;;
   esac
 }
 
-mkdir -p "$PROJECT/.ai/project-index/DOMAINS"
+mkdir -p "$PROJECT/.ai/project-index"
 
 write_managed "$PROJECT/AGENTS.md" <<'EOF'
 # Agent Instructions
 
-At the start of every task, run `ai-dev .` (initializes adapters, refreshes the index, syncs rules; safe, idempotent, auto-applies kit updates).
+The **Project card** below this block is the project's map — stack, business features, entry points. Do not explore to rediscover it. The index refreshes itself on every `ai-dev query`; run `ai-dev .` only on first setup or after a kit update.
 
-Locate work through the project index — tiered, stopping as soon as the work is located:
-1. `ai-dev query map` — stack, tooling, domains.
-2. `ai-dev query symbol|route|hook|file|domain|table|env <term>` — exact lookups answered in a few lines.
-3. `ai-dev query api <Class|domain>` — **every public method's full signature, line range, and summary, without reading any file.** Use this before calling or modifying code; do not open a file just to learn a signature.
-4. `ai-dev query snippet <Class::method>` — **only the lines that symbol occupies.** Never read a whole file for one method.
-5. `ai-dev query callers <Class::method>` — every file that calls it, for edit-impact before changing a signature.
-6. `.ai/project-index/PROJECT_MAP.md`, then the one relevant `DOMAINS/<domain>.md`.
-7. Grep a single line from `SYMBOLS.jsonl` for anything the above doesn't answer — never read it whole.
-8. On demand only: `ROUTES.md` (routing), `SCHEMA.md` (database schema), `FRAMEWORK.md` (events, policies, queues, schedule), `HOOKS.md` (WordPress hooks), `RELATIONS.md` (dependency tracing), `FILES.md` (full inventory).
+Locate work with `ai-dev query` — stop as soon as the work is located:
+1. `find "<task in a few words>"` — **start here.** The files and exact line ranges the task touches, with the route → handler → service chain and tests. Read only those ranges. `context "<task>"` also inlines the top method bodies under one token budget. A `WEAK MATCH` header means the wording missed: rephrase with words from the card instead of trusting the list.
+2. `feature <Entity>` — every file of one business entity (model, controller, service, admin, migrations, tests) with its routes, table columns, and relations. `brief` — the full project overview.
+3. `api <Class>` — every public method's signature, line range, and summary without opening the file. `snippet <Class::method>` — only that symbol's lines. Never read a whole file for one method or one signature.
+4. `impact <Class::method>` — callers (method + line), routes, tests. Run it before changing a signature or behavior.
+5. Exact lookups: `symbol|route|hook|file|table|env|domain <term>`. The generated maps in `.ai/project-index/` (`PROJECT_MAP.md`, `ROUTES.md`, `SCHEMA.md`, `FRAMEWORK.md`, `HOOKS.md`) are on-demand only; never read `SYMBOLS.jsonl` whole.
 
-Project rules live in `.ai/rules/` — one shared set every editor reads (Cursor sees it through the `.cursor/rules` symlink). Read `.ai/rules/00-core/` at task start and the topical directories matching what you touch; never copy rules into an editor-specific folder.
+Project rules live in `.ai/rules/` — one shared set every editor reads (Cursor sees it through the `.cursor/rules` symlink). Run `ai-dev query rules <path>` for the files that apply to what you are editing and read only those — the always-on ones once per session; never copy rules into an editor-specific folder.
 
 Keep every change proportional to the request: edit in place with targeted replacements, never rewrite a whole file to change part of it, do not create new files (or README/summary/notes files) for small work, and make no drive-by renames, reformatting, or refactors in code you were not asked to touch. Review the final diff — every changed line must trace to the request.
 
 Before reporting any change complete, run `ai-dev verify` and clear every blocking finding; add `--gates` to also run the project's own test/analyse/lint. A change is not done until it passes.
 
-Open a full source file only when you are about to change it, or when the index is missing detail. The index is never authoritative for security, payments, authorization, tenancy, concurrency, migrations, destructive operations, or production incidents — verify those directly in source. Refresh with `ai-dev .` after source changes.
+Open a full source file only when you are about to change it, or when the index is missing detail. The index is never authoritative for security, payments, authorization, tenancy, concurrency, migrations, destructive operations, or production incidents — verify those directly in source.
 EOF
 
 adapter_body claude | write_managed "$PROJECT/CLAUDE.md"
@@ -344,7 +351,7 @@ write_generated "$PROJECT/.ai/project-index/README.md" <<'EOF'
 
 Generated and incrementally maintained by `ai-dev-project-index` (ai-dev-kit).
 
-Shared by Cursor, VS Code/Copilot, Claude Code, and spec workflows so every tool reuses the same map. Do not edit generated files manually. Rebuild with `ai-dev-project-index .` (force a full re-parse with `--full`).
+Shared by every editor and agent so all tools reuse the same map. Do not edit generated files manually; query them with `ai-dev query` (`brief`, `find`, `feature`, `api`, `snippet`, `impact`). The index refreshes itself on every query — force a full re-parse with `ai-dev --full .`.
 EOF
 
 # The index-first Cursor rule is owned by ai-dev-project-rules since kit 1.4.0

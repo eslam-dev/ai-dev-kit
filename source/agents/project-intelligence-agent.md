@@ -12,17 +12,16 @@ Maintain the persistent index located at:
 
 ## Start of every task
 - Check the index before scanning the repository.
-- Run `ai-dev-project-index .`.
-- Read the relevant generated maps.
+- Start from the project card in `AGENTS.md` (`ai-dev query brief` for the full overview); the index refreshes itself on every query.
+- Locate the work with `ai-dev query find "<task>"`.
 - Inspect only the smallest relevant source set.
 
 ## Index contents
-- `PROJECT_MAP.md`: tier-1 overview — stack, domains, entry points, key files per domain, responsibility-code legend.
-- `DOMAINS/`: per-domain/module file tables (the tier-2 read).
+- `PROJECT_MAP.md`: overview — stack, business features, entry points, quality gates, responsibility-code legend.
 - `SYMBOLS.jsonl`: one compact JSON record per file — grep single lines for exact lookups, never read whole.
 - `ROUTES.md`: method, URI, handler, defining file (on demand).
-- `RELATIONS.md`: project-internal imports, model relations, tables (on demand).
-- `FILES.md`: compact path → domain inventory (on demand).
+- `SCHEMA.md` / `FRAMEWORK.md`: database schema; events, policies, queues, schedule (on demand).
+- Per-file, per-entity, and dependency views are queries, not files: `ai-dev query file|feature|domain|impact`.
 - `manifest.json`: hashes and indexing metadata.
 
 ## Required mapping

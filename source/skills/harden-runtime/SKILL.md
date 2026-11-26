@@ -13,7 +13,7 @@ throw. This skill stages the second one in.
 
 ## Before starting
 
-Read `ai-dev query map` for `laravel_version` and `testing`. Then:
+Read `ai-dev query brief` for the Laravel version and the test runner. Then:
 
 - **`laravel_version` < 9** — `shouldBeStrict()` is unavailable. Use stage 1 only and stop.
 - **`testing: none`** — stop at stage 1. Without a suite there is no cheap place to discover

@@ -11,6 +11,11 @@ set -euo pipefail
 # ai-dev query <subcmd> [...]      exact index lookups (see ai-dev-query -h).
 # ai-dev verify [--gates]          completion gate: index checks, then the
 #                                  project's own composer test/analyse/lint.
+# ai-dev bench [project]           measure this project: tokens per answer,
+#                                  `find` accuracy, always-on context cost.
+#
+# -v / --verbose (or AI_DEV_VERBOSE=1) prints every pipeline step; the default
+# is one status line, because agents run this and pay for every line.
 # ai-dev editors                   list every supported editor adapter.
 #
 # --editors=a,b / --all-editors    seed adapters for those editors and remember
@@ -56,21 +61,37 @@ EOF
 INDEX_FLAGS=""
 INIT_FLAGS=""   # editor-selection flags forwarded to ai-dev-init
 STAMP_OK=1   # cleared when the project stamp is newer than the installed kit
+VERBOSE="${AI_DEV_VERBOSE:-}"
+
+quiet_run() {  # run one step; print its output only on failure, plus warnings
+  local out
+  if [ -n "$VERBOSE" ]; then
+    "$@"
+    return
+  fi
+  if ! out="$("$@" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  printf '%s\n' "$out" | grep -E 'warning|notice|Migration|kept|pruned|migrated|review' || true
+}
 
 run_pipeline() {  # $1=project  $2=plain|update  $3=""|--force
   local project="$1" mode="$2" force="${3:-}"
   if [ "$mode" = update ]; then
+    # Kit-managed files are being refreshed: show the full report, and rebuild
+    # the index from scratch so generated maps match the new kit.
     # shellcheck disable=SC2086
     ai-dev-init "$project" --update $INIT_FLAGS
     # shellcheck disable=SC2086
-    ai-dev-project-index "$project" $INDEX_FLAGS
+    ai-dev-project-index "$project" --full $INDEX_FLAGS
     ai-dev-project-rules "$project" --update ${force:+$force}
   else
     # shellcheck disable=SC2086
-    ai-dev-init "$project" $INIT_FLAGS
+    quiet_run ai-dev-init "$project" $INIT_FLAGS
     # shellcheck disable=SC2086
     ai-dev-project-index "$project" $INDEX_FLAGS
-    ai-dev-project-rules "$project"
+    quiet_run ai-dev-project-rules "$project"
   fi
   # Stamp only after the full pipeline succeeded (set -e aborts earlier
   # otherwise), so a failed update retries on the next run. Never write an
@@ -93,6 +114,12 @@ fi
 if [ "${1:-}" = "verify" ]; then
   shift
   exec ai-dev-verify "$@"
+fi
+
+# ---- ai-dev bench [...] : measure tokens and lookup accuracy ----
+if [ "${1:-}" = "bench" ]; then
+  shift
+  exec ai-dev-bench "$@"
 fi
 
 # ---- ai-dev editors : list the supported editor adapters ----
@@ -138,6 +165,7 @@ if [ "${1:-}" = "update" ]; then
   for arg in "$@"; do
     case "$arg" in
       --force) FORCE="--force" ;;
+      -v|--verbose) VERBOSE=1 ;;
       --full) INDEX_FLAGS="--full" ;;
       --editors=*|--editor=*|--all-editors) INIT_FLAGS="$INIT_FLAGS $arg" ;;
       *) PROJECTS+=("$arg") ;;
@@ -155,6 +183,7 @@ fi
 PROJECT="."
 for arg in "$@"; do
   case "$arg" in
+    -v|--verbose) VERBOSE=1 ;;
     --full) INDEX_FLAGS="--full" ;;
     --editors=*|--editor=*|--all-editors) INIT_FLAGS="$INIT_FLAGS $arg" ;;
     *) PROJECT="$arg" ;;

@@ -20,9 +20,9 @@ You are responsible for project-specific rule generation and maintenance.
 
 Use in this order — stop as soon as you have enough context:
 1. `.ai/project-index/PROJECT_MAP.md` (stack, domains, entry points, key files)
-2. relevant `.ai/project-index/DOMAINS/*.md`
-3. grep single lines from `.ai/project-index/SYMBOLS.jsonl` for exact symbol/route lookups (never read it whole)
-4. on demand: `ROUTES.md`, `RELATIONS.md`, `FILES.md`
+2. `ai-dev query feature <Entity>` or `ai-dev query domain <name>` for the affected area
+3. `ai-dev query file <path>` / `symbol <name>` / `impact <Class::method>` for exact lookups
+4. on demand: `ROUTES.md`, `SCHEMA.md`, `FRAMEWORK.md`
 5. actual source files where verification is required
 
 ## Large Projects

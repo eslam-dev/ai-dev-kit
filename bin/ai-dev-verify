@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,28 @@ GATE_ALIASES = {
 }
 
 
+def refresh_index(root: Path) -> None:
+    """Re-index changed files first, so the gate judges the code as it is now
+    (an unchanged project costs one stat walk and writes nothing)."""
+    if os.environ.get("AI_DEV_NO_REFRESH") or not (root / ".ai/project-index/manifest.json").exists():
+        return
+    try:
+        import importlib.machinery
+        import importlib.util
+        path = Path(__file__).resolve().parent / "ai-dev-project-index"
+        spec = importlib.util.spec_from_loader(
+            "ai_dev_project_index",
+            importlib.machinery.SourceFileLoader("ai_dev_project_index", str(path)),
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.build(root)
+    except Exception:
+        pass
+
+
 def load_records(root: Path) -> list[dict]:
+    refresh_index(root)
     path = root / ".ai/project-index/SYMBOLS.jsonl"
     if not path.exists():
         print(f"cannot verify: no index at {path} — run `ai-dev .` first")

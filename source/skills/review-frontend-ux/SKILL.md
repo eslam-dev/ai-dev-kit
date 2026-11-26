@@ -7,7 +7,7 @@ description: Audit the frontend for UI/UX issues, verify responsiveness across b
 Audit every page/view reachable from the project's routes, not just the ones just changed, unless the request explicitly scopes this to specific pages.
 
 ## Method
-1. Enumerate frontend pages/views from `.ai/project-index/ROUTES.md` and the relevant `DOMAINS/*.md` (Inertia pages under `resources/js`, or Blade views under `resources/views`).
+1. Enumerate frontend pages/views from `.ai/project-index/ROUTES.md` and `ai-dev query domain <name>` (Inertia pages under `resources/js`, or Blade views under `resources/views`).
 2. For each page, review UI/UX: layout consistency, navigation, empty/loading/error states, form validation feedback, focus order, color contrast, alt text, labels, and semantic landmarks.
 3. Check responsiveness at mobile (~375px), tablet (~768px), and desktop (~1280px+) widths: no horizontal overflow, no overlapping or clipped elements, tap targets large enough, text readable without zoom.
 4. Run Lighthouse per page (`npx lighthouse <url> --output=json --chrome-flags="--headless"`, or the project's existing Lighthouse/CI config if one exists), capturing Performance, Accessibility, Best Practices, and SEO.

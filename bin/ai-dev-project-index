@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 # Root-anchored ignores (path prefixes from the project root).
 IGNORE_PREFIXES = (
@@ -56,7 +56,22 @@ PHP_DOC_SUMMARY = re.compile(r"(?m)^\s*\*\s*(?P<line>[^@\s][^\n]*)")
 CALL_THIS = re.compile(r"\$this->(?P<name>[A-Za-z_]\w*)\s*\(")
 CALL_STATIC = re.compile(r"(?<![\w$])(?P<class>[A-Z][\w]*)::(?P<name>[A-Za-z_]\w*)\s*\(")
 CALL_NEW = re.compile(r"(?<![\w$])new\s+(?P<class>[A-Z][\w\\]*)\s*\(")
-CALL_VAR = re.compile(r"\$(?!this\b)\w+->(?P<name>[A-Za-z_]\w*)\s*\(")
+CALL_VAR = re.compile(r"\$(?!this\b)(?P<var>\w+)->(?P<name>[A-Za-z_]\w*)\s*\(")
+# `$this->orders->refund(` — the receiver is an injected/typed property, the most
+# common Laravel call shape. Resolved to a class through TYPED_VAR.
+CALL_PROP = re.compile(r"\$this->(?P<prop>[A-Za-z_]\w*)->(?P<name>[A-Za-z_]\w*)\s*\(")
+# Typed properties, promoted constructor params, and typed function params.
+TYPED_VAR = re.compile(r"(?<![\w\\$])\??(?P<type>[A-Z][\w\\]*)\s+\$(?P<name>\w+)")
+BODY_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+BODY_NOISE = {
+    "this", "return", "function", "public", "private", "protected", "static", "new", "null",
+    "true", "false", "array", "string", "int", "bool", "float", "void", "self", "class",
+    "foreach", "else", "elseif", "isset", "empty", "throw", "catch", "try", "use", "and",
+    "the", "for", "while", "get", "set", "with", "from", "not", "when", "data", "value",
+    "result", "item", "key", "request", "response", "json", "where", "first", "all",
+}
+BODY_TERM_CAP = 20
+CALLS_PER_SYMBOL = 25
 CALL_NOISE = {
     "class", "if", "for", "foreach", "while", "switch", "match", "fn", "function",
     "array", "isset", "unset", "empty", "list", "echo", "print", "return", "catch",
@@ -223,6 +238,9 @@ def is_ignored(rel: str) -> bool:
 
 def discover(root: Path) -> list[Path]:
     files = []
+    # In a Laravel app public/ holds only the front controller plus built or
+    # vendor-published assets — never project source worth indexing.
+    laravel_public = (root / "artisan").exists()
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         rel_dir = "" if rel_dir == "." else rel_dir
@@ -235,7 +253,9 @@ def discover(root: Path) -> list[Path]:
         ]
         for name in filenames:
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if is_ignored(rel):
+            if is_ignored(rel) or name.endswith((".min.js", ".min.css")):
+                continue
+            if laravel_public and rel.startswith("public/") and rel != "public/index.php":
                 continue
             if Path(name).suffix.lower() in SOURCE_SUFFIXES or name in SPECIAL_FILES or rel.startswith("routes/"):
                 files.append(Path(dirpath) / name)
@@ -456,7 +476,7 @@ def domain_of(rel: str, psr4_dirs: list[str]) -> str:
             return parts[3]
         return "Frontend"
     if rel.startswith("resources/views/"):
-        if len(parts) >= 3 and parts[2].lower() not in {"layouts", "components", "partials", "vendor"}:
+        if len(parts) >= 4 and parts[2].lower() not in {"layouts", "components", "partials", "vendor"}:
             return parts[2]
         return "Views"
     if rel.startswith("routes/"):
@@ -795,28 +815,60 @@ def docblock_summary(text: str, decl_start: int) -> str:
     return " ".join(m.group("line").split())[:140]
 
 
-def call_edges(masked: str, start: int, end: int, self_class: str | None) -> list[str]:
-    """Outgoing call targets inside a body: Class::method, Self::method, method."""
+def short_type(name: str) -> str:
+    return name.rsplit("\\", 1)[-1]
+
+
+def call_edges(masked: str, start: int, end: int, self_class: str | None,
+               types: dict[str, str] | None = None) -> list[str]:
+    """Outgoing call targets inside a body: Class::method, Self::method, method.
+
+    `types` maps a property/variable name to its declared class so that
+    `$this->orders->refund()` and `$order->refund()` resolve to a class instead
+    of staying an unqualified name.
+    """
     body = masked[start:end]
+    types = types or {}
     edges: list[str] = []
     for m in CALL_THIS.finditer(body):
         if m.group("name") not in CALL_NOISE:
             edges.append(f"{self_class}::{m.group('name')}" if self_class else m.group("name"))
+    for m in CALL_PROP.finditer(body):
+        owner = types.get(m.group("prop"))
+        edges.append(f"{owner}::{m.group('name')}" if owner else m.group("name"))
     for m in CALL_STATIC.finditer(body):
         if m.group("name") not in CALL_NOISE:
             cls = m.group("class")
             edges.append(f"{'self' if cls in {'self', 'static'} and self_class is None else cls}::{m.group('name')}")
     for m in CALL_NEW.finditer(body):
-        edges.append(f"{m.group('class').rsplit(chr(92), 1)[-1]}::__construct")
+        edges.append(f"{short_type(m.group('class'))}::__construct")
     for m in CALL_VAR.finditer(body):
         if m.group("name") not in CALL_NOISE:
-            edges.append(m.group("name"))
+            owner = types.get(m.group("var"))
+            edges.append(f"{owner}::{m.group('name')}" if owner else m.group("name"))
     seen, unique = set(), []
     for edge in edges:
         if edge not in seen:
             seen.add(edge)
             unique.append(edge)
-    return unique[:40]
+    return unique[:CALLS_PER_SYMBOL]
+
+
+def body_terms(body: str, own_name: str) -> str:
+    """The most frequent identifier words inside a body, space-joined.
+
+    Lets `find` match a task word that only appears in the implementation
+    (a column, a called method, an array key) — not just in names and docblocks.
+    """
+    own = {u.lower() for u in WORD_SPLIT.split(own_name) if u}
+    counts: dict[str, int] = defaultdict(int)
+    for word in BODY_WORD.findall(body):
+        for unit in WORD_SPLIT.split(word):
+            unit = unit.lower()
+            if len(unit) >= 3 and unit not in BODY_NOISE and unit not in own and not unit.isdigit():
+                counts[unit] += 1
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:BODY_TERM_CAP]
+    return " ".join(word for word, _ in top)
 
 
 # ---------------------------------------------------------------------------
@@ -855,7 +907,7 @@ def parse(path: Path, rel: str, is_wp: bool, psr4_dirs: list[str]) -> dict[str, 
         first_type_pos = None
         current_class = None
         pending_attrs: list[str] = []
-        file_calls: list[str] = []
+        file_types = {m.group("name"): short_type(m.group("type")) for m in TYPED_VAR.finditer(masked)}
         # Interleave attribute lines and declarations by position.
         events = sorted(
             [(m.start(), "attr", m) for m in PHP_ATTR.finditer(text)]
@@ -890,7 +942,15 @@ def parse(path: Path, rel: str, is_wp: bool, psr4_dirs: list[str]) -> dict[str, 
                 close = body_range(masked, body_start)
                 if close is not None:
                     sym["end"] = line_of(close)
-                    file_calls.extend(call_edges(masked, body_start, close, current_class))
+                    sig_types = {tm.group("name"): short_type(tm.group("type"))
+                                 for tm in TYPED_VAR.finditer(signature)}
+                    edges = call_edges(masked, body_start, close, current_class,
+                                       {**file_types, **sig_types})
+                    if edges:
+                        sym["calls"] = edges
+                    terms = body_terms(text[body_start:close], sym["name"])
+                    if terms:
+                        sym["terms"] = terms
                 else:
                     sym["abstract"] = True
                 doc = docblock_summary(text, pos)
@@ -1011,14 +1071,6 @@ def parse(path: Path, rel: str, is_wp: bool, psr4_dirs: list[str]) -> dict[str, 
             if schema:
                 extras["schema"] = schema
 
-        if file_calls:
-            seen, unique = set(), []
-            for edge in file_calls:
-                if edge not in seen:
-                    seen.add(edge)
-                    unique.append(edge)
-            extras["calls"] = unique[:80]
-
     elif path.suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".vue"}:
         for m in JS_DECL.finditer(text):
             name = m.group("func") or m.group("const") or m.group("class")
@@ -1041,27 +1093,6 @@ def parse(path: Path, rel: str, is_wp: bool, psr4_dirs: list[str]) -> dict[str, 
     }
     record.update(extras)
     return record
-
-
-def internal_import_filter(records: dict[str, Any]):
-    # Keep only project-internal imports in RELATIONS.md: PHP imports whose
-    # root namespace is declared somewhere in this project, and relative or
-    # aliased JS imports. Framework/vendor imports stay out of the generated
-    # markdown (they remain available in SYMBOLS.jsonl).
-    php_roots = set()
-    for rec in records.values():
-        ns = rec.get("namespace")
-        if ns:
-            php_roots.add(ns.split("\\")[0])
-
-    def is_internal(imp: str) -> bool:
-        if imp.startswith(("./", "../", "@/", "~/")):
-            return True
-        if "\\" in imp:
-            return imp.split("\\")[0] in php_roots
-        return False
-
-    return is_internal
 
 
 def write_if_changed(path: Path, content: str) -> None:
@@ -1109,35 +1140,316 @@ def runtime_routes(root: Path) -> list[dict[str, str]] | None:
         return None
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("project", nargs="?", default=".")
-    ap.add_argument("--full", action="store_true")
-    ap.add_argument("--print-stack", action="store_true",
-                    help="print detected stack JSON and exit (writes nothing)")
-    ap.add_argument("--runtime", action="store_true",
-                    help="additionally run `php artisan route:list --json` for ground-truth routes (opt-in; executes project code)")
-    args = ap.parse_args()
+# ---------------------------------------------------------------------------
+# Features — the project's business vocabulary
+# ---------------------------------------------------------------------------
+# `domain` is the directory layer (Http, Models, Services): it describes the
+# framework, which an agent already knows. A *feature* groups every file that
+# belongs to one business entity — the Teacher model, its controller, service,
+# Filament resource, migration, and tests — which is what a task is about.
 
-    root = Path(args.project).resolve()
+FEATURE_SKIP_RESP = {"routes", "config", "provider"}
+GENERIC_DIRS = {
+    "app", "src", "http", "controllers", "models", "services", "resources", "pages", "views",
+    "api", "filament", "livewire", "database", "migrations", "tests", "feature", "unit",
+    "requests", "policies", "jobs", "listeners", "events", "js", "components", "widgets",
+    "relationmanagers", "seeders", "factories", "console", "commands", "admin", "v1", "v2",
+}
 
-    if args.print_stack:
-        files = discover(root)
-        stack = detect_stack(root, source_file_count=len(files))
-        print(json.dumps(stack, ensure_ascii=False, indent=1, sort_keys=True))
+
+def singular(word: str) -> str:
+    w = word.lower()
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("sses"):
+        return w[:-2]
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        return w[:-1]
+    return w
+
+
+def name_words(name: str) -> list[str]:
+    return [singular(u) for u in WORD_SPLIT.split(name) if u]
+
+
+def contains_run(haystack: list[str], needle: tuple[str, ...]) -> bool:
+    n = len(needle)
+    return any(tuple(haystack[i:i + n]) == needle for i in range(len(haystack) - n + 1))
+
+
+def assign_features(records: dict[str, Any]) -> None:
+    """Set record["feature"] to the business entity each file belongs to."""
+    entities: dict[tuple[str, ...], str] = {}
+    table_entity: dict[str, str] = {}
+    own: dict[str, str] = {}
+    for rel in sorted(records):
+        rec = records[rel]
+        rec.pop("feature", None)
+        if rec["responsibility"] not in {"model", "entity"}:
+            continue
+        cls = next((s["name"] for s in rec["symbols"] if s["kind"] == "class"), None)
+        if not cls or cls in {"Model", "BaseModel"}:
+            continue
+        words = tuple(name_words(cls))
+        if not words:
+            continue
+        entities.setdefault(words, cls)
+        own[rel] = entities[words]
+        for table in rec.get("tables", []):
+            table_entity.setdefault(table, entities[words])
+        # Eloquent's default table name, when the model declares none.
+        table_entity.setdefault("_".join(words[:-1] + (words[-1] + "s",)), entities[words])
+    if not entities:
         return
+    by_len = sorted(entities, key=lambda w: (-len(w), w))
 
+    def match(text: str) -> str | None:
+        words = name_words(text)
+        for needle in by_len:
+            if contains_run(words, needle):
+                return entities[needle]
+        return None
+
+    for rel, rec in records.items():
+        if rel in own:
+            rec["feature"] = own[rel]
+            continue
+        if rec["responsibility"] in FEATURE_SKIP_RESP:
+            continue
+        feature = next((table_entity[t] for t in rec.get("tables", []) if t in table_entity), None)
+        if not feature:
+            parts = Path(rel).parts
+            feature = match(parts[-1].split(".")[0])
+            if not feature:
+                for segment in reversed(parts[:-1]):
+                    if segment.lower() in GENERIC_DIRS:
+                        continue
+                    feature = match(segment)
+                    if feature:
+                        break
+        if feature:
+            rec["feature"] = feature
+
+
+def merge_domain_case(records: dict[str, Any]) -> None:
+    """`Filament` and `filament` are one domain — keep the larger spelling."""
+    counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for rec in records.values():
+        counts[rec["domain"].lower()][rec["domain"]] += 1
+    canon = {low: sorted(names, key=lambda n: (-names[n], n))[0] for low, names in counts.items()}
+    for rec in records.values():
+        rec["domain"] = canon[rec["domain"].lower()]
+
+
+def clean_relation_target(target: str) -> str:
+    return short_type(target.replace("::class", "").strip().strip("'\""))
+
+
+def build_brief(records: dict[str, Any], stack: dict[str, Any], name: str,
+                max_features: int = 14, stable: bool = False) -> list[str]:
+    """The whole project in ~40 lines: stack, business features, entry points, hubs.
+
+    `stable=True` omits volatile counts so the text only changes when the
+    project's shape does (used for the card committed inside AGENTS.md).
+    """
+    recs = list(records.values())
+    lines = [f"{name}: {', '.join(stack_labels(stack))}"]
+    versions = []
+    if stack.get("laravel_version"):
+        versions.append(f"laravel {stack['laravel_version']}")
+    if stack.get("php_version"):
+        versions.append(f"php {stack['php_version']}")
+    if versions:
+        lines[0] += f" ({', '.join(versions)})"
+
+    quality = []
+    scripts = stack.get("composer_scripts") or {}
+    for key, label in (("testing", "tests"), ("static_analysis", "static"), ("formatter", "fmt")):
+        if stack.get(key) and stack[key] != "none":
+            quality.append(f"{label} {stack[key]}")
+    run = [f"composer {n}" for n in ("test", "analyse", "analyze", "lint", "format") if n in scripts]
+    if quality or run:
+        lines.append("quality: " + " · ".join(quality) + (f" — run: {', '.join(run)}" if run else ""))
+
+    if not stable:
+        resp_counts: dict[str, int] = defaultdict(int)
+        for rec in recs:
+            resp_counts[rec["responsibility"]] += 1
+        top = sorted(resp_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:9]
+        lines.append(f"size: {len(recs)} files — " + " · ".join(f"{c} {n}" for c, n in top))
+
+    # Which class does a route handler belong to?
+    class_feature = {}
+    class_files: dict[str, str] = {}
+    for rec in recs:
+        for sym in rec["symbols"]:
+            if sym["kind"] in {"class", "interface", "trait", "enum"}:
+                class_files.setdefault(sym["name"], rec["path"])
+                if rec.get("feature"):
+                    class_feature.setdefault(sym["name"], rec["feature"])
+
+    features: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in recs:
+        if rec.get("feature"):
+            features[rec["feature"]].append(rec)
+    route_count: dict[str, int] = defaultdict(int)
+    route_prefix: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for rec in recs:
+        for route in rec["routes"]:
+            if route["method"] in WP_ROW_KINDS or route["method"] in {"LIVEWIRE", "FILAMENT"}:
+                continue
+            handler_cls = re.split(r"[@:]", str(route.get("handler", "")))[0]
+            feature = class_feature.get(short_type(handler_cls))
+            if not feature:
+                continue
+            route_count[feature] += 1
+            segs = [x for x in str(route.get("uri", "")).split("/") if x and not x.startswith("{")]
+            if segs:
+                route_prefix[feature][segs[0] if segs[0] not in {"api", "v1", "v2"} or len(segs) < 2 else segs[1]] += 1
+
+    priority = {code: i for i, code in enumerate(KEY_FILE_PRIORITY)}
+    ranked = sorted(features, key=lambda f: (-len(features[f]), f))
+    big = [f for f in ranked if len(features[f]) >= 3][:max_features]
+    small = [f for f in ranked if f not in big]
+    if big:
+        lines.append("features (entity: layers · table · relations · routes):")
+    for feature in big:
+        members = features[feature]
+        resps = sorted({m["responsibility"] for m in members}, key=lambda r: (priority.get(r, 99), r))
+        head = feature if stable else f"{feature} ({len(members)})"
+        bits = [" ".join(resps[:8])]
+        model = next((m for m in members if m["responsibility"] in {"model", "entity"}), None)
+        if model:
+            if model.get("tables"):
+                bits.append("table " + ",".join(model["tables"][:2]))
+            rels = []
+            for r in model.get("relations", []):
+                if r["kind"] in {"eloquent", "doctrine"}:
+                    item = f"{r['type']} {clean_relation_target(r['target'])}"
+                    if item not in rels:
+                        rels.append(item)
+            if rels:
+                bits.append(", ".join(rels[:4]) + (" …" if len(rels) > 4 else ""))
+        if route_count.get(feature):
+            prefix = sorted(route_prefix[feature].items(), key=lambda kv: (-kv[1], kv[0]))
+            where = f"{prefix[0][0]}/*" if prefix else ""
+            bits.append(f"routes {where}" if stable else f"routes {where} ×{route_count[feature]}")
+        lines.append(f"  {head}: " + " · ".join(b for b in bits if b))
+    if small:
+        lines.append("other entities: " + ", ".join(sorted(small)[:25]) + (" …" if len(small) > 25 else ""))
+
+    if not features:
+        domains: dict[str, int] = defaultdict(int)
+        for rec in recs:
+            domains[rec["domain"]] += 1
+        top = sorted(domains.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        lines.append("areas: " + ", ".join(d if stable else f"{d}({n})" for d, n in top))
+
+    # Entry points: where execution starts.
+    entry: dict[str, int] = defaultdict(int)
+    for rec in recs:
+        for route in rec["routes"]:
+            kind = route["method"]
+            if kind in {"LIVEWIRE", "FILAMENT"}:
+                entry[kind.lower()] += 1
+            elif kind in WP_ROW_KINDS:
+                entry["wp " + kind.lower().replace("add_", "")] += 1
+            else:
+                entry[rec["path"]] += 1
+        if rec["responsibility"] in {"cmd", "job", "listen"}:
+            entry[{"cmd": "commands", "job": "jobs", "listen": "listeners"}[rec["responsibility"]]] += 1
+    if entry:
+        order = sorted(entry.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        lines.append("entry: " + " · ".join(k if stable else f"{k} ×{n}" for k, n in order))
+
+    # Hubs: project classes the most other files call into.
+    callers: dict[str, set[str]] = defaultdict(set)
+    for rec in recs:
+        for sym in rec["symbols"]:
+            for edge in sym.get("calls", []):
+                cls = edge.rpartition("::")[0]
+                if cls in class_files and class_files[cls] != rec["path"]:
+                    callers[cls].add(rec["path"])
+    hubs = sorted(callers.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:6]
+    hubs = [(c, f) for c, f in hubs if len(f) >= 2]
+    if hubs:
+        lines.append("hubs (most-called): " + " · ".join(c if stable else f"{c} ←{len(f)}" for c, f in hubs))
+
+    shared = sorted(
+        Path(rec["path"]).stem for rec in recs
+        if not rec.get("feature") and rec["responsibility"] in {"svc", "action", "job", "handler", "repo"}
+    )
+    if shared and features:
+        lines.append("shared (no single entity): " + ", ".join(shared[:10]) + (" …" if len(shared) > 10 else ""))
+    return lines
+
+
+CARD_BEGIN = "<!-- ai-dev-card:begin — generated from the project index by `ai-dev .`; do not edit -->"
+CARD_END = "<!-- ai-dev-card:end -->"
+CARD_BYTES = 1200  # ~300 tokens, always in context
+
+
+def card_text(records: dict[str, Any], stack: dict[str, Any], name: str) -> str:
+    # Shrink by listing fewer features in full — the rest stay named on the
+    # "other entities" line, so the card never loses an entity.
+    for count in range(8, -1, -1):
+        lines = build_brief(records, stack, name, max_features=count, stable=True)
+        if sum(len(l) + 1 for l in lines) <= CARD_BYTES:
+            break
+    else:
+        lines = [l[:300] for l in lines]
+    body = "\n".join(lines)
+    return (
+        f"{CARD_BEGIN}\n## Project card\n\n```text\n{body}\n```\n\n"
+        "More: `ai-dev query brief` (full), `ai-dev query feature <Name>` (one entity's files).\n"
+        f"{CARD_END}"
+    )
+
+
+def write_card(root: Path, card: str) -> None:
+    """Keep the card inside AGENTS.md (outside the managed block) current."""
+    path = root / "AGENTS.md"
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    if CARD_BEGIN.split(" — ")[0] in text and CARD_END in text:
+        a = text.index(CARD_BEGIN.split(" — ")[0])
+        b = text.index(CARD_END, a) + len(CARD_END)
+        new = text[:a] + card + text[b:]
+    else:
+        marker = "<!-- ai-dev-kit:end -->"
+        if marker in text:
+            at = text.index(marker) + len(marker)
+            new = text[:at] + "\n\n" + card + text[at:]
+        else:
+            new = text.rstrip("\n") + "\n\n" + card + "\n"
+    if new != text:
+        path.write_text(new, encoding="utf-8")
+
+
+def stat_of(path: Path) -> list[int]:
+    try:
+        st = path.stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return [0, 0]
+
+
+def build(root: Path, full: bool = False, runtime: bool = False, card: bool = False) -> dict[str, Any]:
+    """Bring .ai/project-index/ up to date. Returns {"changed", "files", "reparsed", "stack"}.
+
+    Unchanged projects take the fast path: one directory walk comparing
+    (mtime, size) against the cached stats — no hashing, no parsing, no writes.
+    That is cheap enough for `ai-dev query` to call before every lookup, so an
+    agent never has to refresh the index by hand.
+    """
     out = root / ".ai/project-index"
-    domains_dir = out / "DOMAINS"
-    out.mkdir(parents=True, exist_ok=True)
-    domains_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out / "manifest.json"
     symbols_path = out / "SYMBOLS.jsonl"
-    legacy_symbols_path = out / "SYMBOLS.json"
+    cache_path = out / ".cache.json"
 
-    old_manifest = {}
-    old_symbols: dict[str, Any] = {}
-    if not args.full and manifest_path.exists():
+    old_manifest: dict[str, Any] = {}
+    if not full and manifest_path.exists():
         try:
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception:
@@ -1146,7 +1458,33 @@ def main() -> None:
     # responsibility codes, ...) may have changed with the format.
     if old_manifest.get("version") != VERSION:
         old_manifest = {}
-    if not args.full and old_manifest and symbols_path.exists():
+    old_stats: dict[str, list[int]] = {}
+    if old_manifest and cache_path.exists():
+        try:
+            old_stats = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            old_stats = {}
+
+    files = discover(root)
+    current_paths = {p.relative_to(root).as_posix(): p for p in files}
+    stats = {rel: stat_of(path) for rel, path in current_paths.items()}
+
+    if (old_manifest and not runtime and symbols_path.exists() and stats == old_stats
+            and (out / "PROJECT_MAP.md").exists()):
+        agents = root / "AGENTS.md"
+        card_ok = True
+        if card and agents.exists():
+            try:
+                card_ok = CARD_END in agents.read_text(encoding="utf-8")
+            except OSError:
+                card_ok = True
+        if card_ok:
+            return {"changed": False, "files": len(stats), "reparsed": 0,
+                    "stack": stack_labels(old_manifest.get("stack", {}))}
+
+    out.mkdir(parents=True, exist_ok=True)
+    old_symbols: dict[str, Any] = {}
+    if old_manifest and symbols_path.exists():
         try:
             for line in symbols_path.read_text(encoding="utf-8").splitlines():
                 rec = json.loads(line)
@@ -1155,24 +1493,30 @@ def main() -> None:
         except Exception:
             old_symbols = {}
 
-    files = discover(root)
     stack = detect_stack(root, source_file_count=len(files))
     is_wp = stack["wordpress"] is not None
     psr4_dirs = sorted({p for p in stack.get("psr4", {}).values() if p}, key=len, reverse=True)
 
-    current_paths = {p.relative_to(root).as_posix(): p for p in files}
     old_hashes = old_manifest.get("files", {})
     records: dict[str, Any] = {}
     manifest_files: dict[str, str] = {}
+    reparsed = 0
 
     for rel, path in current_paths.items():
-        h = digest(path)
+        # Same (mtime, size) as last run: trust the recorded hash, skip the read.
+        if rel in old_hashes and rel in old_symbols and old_stats.get(rel) == stats[rel]:
+            h = old_hashes[rel]
+        else:
+            h = digest(path)
         manifest_files[rel] = h
-        if not args.full and old_hashes.get(rel) == h and rel in old_symbols:
+        if old_hashes.get(rel) == h and rel in old_symbols:
             records[rel] = old_symbols[rel]
         else:
             records[rel] = parse(path, rel, is_wp, psr4_dirs)
+            reparsed += 1
 
+    for rec in records.values():
+        rec.pop("tested_by", None)
     # file -> test mapping: match *Test classes and project-namespace imports.
     class_files: dict[str, str] = {}
     for rel, rec in records.items():
@@ -1196,24 +1540,24 @@ def main() -> None:
     for rel, tests in tested_by.items():
         records[rel]["tested_by"] = sorted(tests)[:10]
 
-    domains: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    merge_domain_case(records)
+    assign_features(records)
+
+    domains: dict[str, int] = defaultdict(int)
     all_routes = []
     all_hooks = []
-    all_relations = []
     for record in records.values():
-        domains[record["domain"]].append(record)
+        domains[record["domain"]] += 1
         for route in record["routes"]:
             row = {"file": record["path"], **route}
             if route["method"] in WP_ROW_KINDS:
                 all_hooks.append(row)
             else:
                 all_routes.append(row)
-        for relation in record["relations"]:
-            all_relations.append({"file": record["path"], **relation})
 
-    # PROJECT_MAP.md is the tier-1 read: stack, domains, entry points, quality
-    # gates, legend, and a few key files per domain — most tasks should need
-    # only this file plus one DOMAINS/*.md (or an `ai-dev query` call).
+    # PROJECT_MAP.md is the one generated overview: stack, business features,
+    # entry points, quality gates. Everything finer-grained is an `ai-dev query`.
     project_map = [
         "# Project Map",
         "",
@@ -1221,11 +1565,16 @@ def main() -> None:
         f"- Detected stack: `{', '.join(stack_labels(stack))}`",
         f"- Indexed files: `{len(records)}`",
         "",
-        "## Domains",
+        "## Overview",
         "",
+        "```text",
+        *build_brief(records, stack, root.name, max_features=40),
+        "```",
+        "",
+        "## Areas (directory layers)",
+        "",
+        ", ".join(f"{name}({domains[name]})" for name in sorted(domains)),
     ]
-    for name in sorted(domains):
-        project_map.append(f"- [{name}](DOMAINS/{re.sub(r'[^A-Za-z0-9._-]+', '-', name)}.md): {len(domains[name])} files")
 
     # Stack-driven entry points.
     entry_candidates: list[str] = []
@@ -1273,20 +1622,14 @@ def main() -> None:
         if len(project_map) and project_map[-1] == "":
             project_map.append("_No quality tooling detected._")
 
-    project_map += ["", "## Key files per domain", ""]
-    priority = {code: i for i, code in enumerate(KEY_FILE_PRIORITY)}
-    for name in sorted(domains):
-        ranked = sorted(
-            (r for r in domains[name] if r["responsibility"] in priority),
-            key=lambda r: (priority[r["responsibility"]], r["path"]),
-        )[:8]
-        if not ranked:
-            continue
-        project_map.append(f"### {name}")
-        for rec in ranked:
-            project_map.append(f"- `{rec['path']}` ({rec['responsibility']})")
-        project_map.append("")
+
     project_map += [
+        "",
+        "## Lookups",
+        "",
+        "`ai-dev query find \"<task>\"` · `feature <Entity>` · `api <Class>` · `snippet <Class::method>` · "
+        "`impact <Class::method>` · `file <path>` · `route|table|env <term>`",
+        "",
         "## Responsibility codes",
         "",
         ", ".join(f"`{code}`={label}" for code, label in sorted(LEGEND.items())),
@@ -1294,7 +1637,7 @@ def main() -> None:
     write_if_changed(out / "PROJECT_MAP.md", "\n".join(project_map) + "\n")
 
     # ROUTES.md — application routes (Laravel/Livewire/Filament).
-    rt_rows = runtime_routes(root) if args.runtime else None
+    rt_rows = runtime_routes(root) if runtime else None
     if rt_rows is not None:
         routes_md = "# Routes\n\n_source: `php artisan route:list --json`_\n\n"
         routes_md += markdown_table(
@@ -1385,55 +1728,21 @@ def main() -> None:
     elif framework_path.exists():
         framework_path.unlink()
 
-    # FILES.md is a compact path -> domain map; per-file symbols live in
-    # DOMAINS/*.md and SYMBOLS.jsonl instead of being duplicated here.
-    files_md = ["# Files", "", "Responsibility codes: see PROJECT_MAP.md.", ""]
-    for name in sorted(domains):
-        files_md.append(f"## {name} ({len(domains[name])})")
-        for rec in sorted(domains[name], key=lambda r: r["path"]):
-            files_md.append(f"- {rec['path']} ({rec['responsibility']})")
-        files_md.append("")
-    write_if_changed(out / "FILES.md", "\n".join(files_md).rstrip() + "\n")
-
-    is_internal = internal_import_filter(records)
-    relation_rows = []
-    for rel in sorted(records):
-        rec = records[rel]
-        internal_imports = [imp for imp in rec["imports"] if is_internal(imp)]
-        for imp in internal_imports[:20]:
-            relation_rows.append([rel, "import", imp])
-        for relation in rec["relations"]:
-            relation_rows.append([rel, relation["type"], relation["target"]])
-        for table in rec["tables"]:
-            relation_rows.append([rel, "table", table])
-    relations_md = "# Relationships\n\nProject-internal imports only; full import lists live in SYMBOLS.jsonl.\n\n"
-    relations_md += markdown_table(["Source", "Relation", "Target"], relation_rows) if relation_rows else "_No relationships detected._"
-    write_if_changed(out / "RELATIONS.md", relations_md + "\n")
-
-    DOMAIN_ROW_CAP = 100
-    existing_domain_files = set(domains_dir.glob("*.md"))
-    generated_domain_files = set()
-    for name, items in sorted(domains.items()):
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name)
-        dest = domains_dir / f"{safe}.md"
-        generated_domain_files.add(dest)
-        rows = []
-        ranked = sorted(items, key=lambda x: x["path"])
-        for rec in ranked[:DOMAIN_ROW_CAP]:
-            rows.append([
-                rec["path"],
-                rec["responsibility"],
-                ", ".join(s["name"] for s in rec["symbols"][:10]),
-            ])
-        body = (
-            f"# Domain: {name}\n\nResponsibility codes: see PROJECT_MAP.md.\n\n"
-            + markdown_table(["File", "Resp", "Symbols"], rows)
-        )
-        if len(ranked) > DOMAIN_ROW_CAP:
-            body += f"\n\n_{len(ranked) - DOMAIN_ROW_CAP} more files — run `ai-dev query domain {name}` or grep `SYMBOLS.jsonl`._"
-        write_if_changed(dest, body + "\n")
-    for stale in existing_domain_files - generated_domain_files:
-        stale.unlink()
+    # Retired outputs: FILES.md, RELATIONS.md and DOMAINS/*.md duplicated what
+    # `ai-dev query file|feature|domain|impact` answers in a few lines, and an
+    # agent that opened one paid thousands of tokens for it.
+    for retired in ("FILES.md", "RELATIONS.md", "last-run.json", "SYMBOLS.json"):
+        stale = out / retired
+        if stale.exists():
+            stale.unlink()
+    domains_dir = out / "DOMAINS"
+    if domains_dir.is_dir():
+        for stale in domains_dir.glob("*.md"):
+            stale.unlink()
+        try:
+            domains_dir.rmdir()
+        except OSError:
+            pass
 
     # One compact JSON record per line so exact lookups are a single-line
     # grep instead of a whole-file read.
@@ -1441,8 +1750,6 @@ def main() -> None:
     for rel in sorted(records):
         symbol_lines.append(json.dumps(records[rel], ensure_ascii=False, separators=(",", ":")))
     write_if_changed(symbols_path, "\n".join(symbol_lines) + "\n")
-    if legacy_symbols_path.exists():
-        legacy_symbols_path.unlink()
 
     manifest = {
         "version": VERSION,
@@ -1450,13 +1757,39 @@ def main() -> None:
         "files": manifest_files,
     }
     write_if_changed(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+    # Machine-local stat cache (mtimes differ per checkout) — keep it out of git.
+    write_if_changed(cache_path, json.dumps(stats, separators=(",", ":"), sort_keys=True))
+    write_if_changed(out / ".gitignore", ".cache.json\n")
 
-    last_run_path = out / "last-run.json"
-    if last_run_path.exists():
-        last_run_path.unlink()
+    if card:
+        write_card(root, card_text(records, stack, root.name))
 
-    print(f"Project index: {out}")
-    print(f"Indexed: {len(records)} files ({', '.join(stack_labels(stack))})")
+    return {"changed": True, "files": len(records), "reparsed": reparsed, "stack": stack_labels(stack)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("project", nargs="?", default=".")
+    ap.add_argument("--full", action="store_true")
+    ap.add_argument("--print-stack", action="store_true",
+                    help="print detected stack JSON and exit (writes nothing)")
+    ap.add_argument("--runtime", action="store_true",
+                    help="additionally run `php artisan route:list --json` for ground-truth routes (opt-in; executes project code)")
+    ap.add_argument("--no-card", action="store_true",
+                    help="do not maintain the project card inside AGENTS.md")
+    args = ap.parse_args()
+
+    root = Path(args.project).resolve()
+
+    if args.print_stack:
+        files = discover(root)
+        stack = detect_stack(root, source_file_count=len(files))
+        print(json.dumps(stack, ensure_ascii=False, indent=1, sort_keys=True))
+        return
+
+    result = build(root, full=args.full, runtime=args.runtime, card=not args.no_card)
+    state = f"{result['reparsed']} re-parsed" if result["changed"] else "up to date"
+    print(f"index: {result['files']} files ({', '.join(result['stack'])}) — {state}")
 
 
 if __name__ == "__main__":

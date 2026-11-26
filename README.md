@@ -59,8 +59,9 @@ token budget, and lints the kit's own content).
 
 | Command | What it does |
 |---|---|
-| `ai-dev .` | Init + index + rules in one step, **with automatic kit-update detection**. The only command normal use requires. |
-| `ai-dev query <sub> <term>` | Side-effect-free exact lookups over the index (see below). |
+| `ai-dev .` | Init + index + rules + project card in one step, **with automatic kit-update detection**. Needed once per project and after a kit upgrade; prints one status line (`-v` for the full report). |
+| `ai-dev query <sub> <term>` | Budgeted lookups over the index (see below). Refreshes the index itself when source changed. |
+| `ai-dev bench [--tasks FILE]` | Measures this project: always-on context cost, `brief` vs the maps, file read vs `snippet`/`api`, and `find` accuracy. |
 | `ai-dev verify [--gates]` | Completion gate: index checks, then optionally the project's own test/analyse/lint. Exit `0` clean, `1` blocking, `2` could not run. |
 | `ai-dev spec <slug>` | Scaffolds `.ai/specs/NNN-slug/{spec,plan,tasks}.md` for large (Tier L/XL) features. |
 | `ai-dev update [--force] [projects...]` | Manual refresh of kit-managed files; `--force` also overwrites locally modified seeded rules. |
@@ -170,49 +171,138 @@ the always-on rule, which cannot be enforced mechanically. For editor-independen
 
 ```text
 .ai/project-index/
-├── PROJECT_MAP.md     # tier-1 read: stack, domains, entry points, quality gates, key files, legend
-├── DOMAINS/            # tier-2 read: one markdown file per discovered domain/module (capped rows)
-├── SYMBOLS.jsonl       # one compact JSON record per file — line numbers, owning class, attributes
+├── PROJECT_MAP.md     # overview: stack, business features, entry points, quality gates, legend
+├── SYMBOLS.jsonl       # one compact JSON record per file — symbols with line ranges, signatures,
+│                       #   per-method call edges, body terms, feature, tests
 ├── ROUTES.md           # on demand: method, URI, name, handler (static parse or --runtime artisan)
 ├── SCHEMA.md           # on demand: database schema folded from migrations
 ├── FRAMEWORK.md        # on demand: events→listeners, policies/gates, queues, schedule
 ├── HOOKS.md            # on demand (WordPress): actions/filters/shortcodes/REST/CPTs — REST routes
 │                       #   without permission_callback are flagged for audit
-├── RELATIONS.md        # on demand: project-internal imports, Eloquent/Doctrine relations, tables
-├── FILES.md            # on demand: compact path → domain inventory
-└── manifest.json       # per-file SHA-256 hashes + the detected stack object
+├── manifest.json       # per-file SHA-256 hashes + the detected stack object
+└── .cache.json         # machine-local (mtime, size) cache — git-ignored automatically
 ```
+
+Per-file, per-entity, and dependency views (`FILES.md`, `RELATIONS.md`, `DOMAINS/*.md` in kits before
+1.9) are no longer written: `ai-dev query file|feature|domain|impact` answers the same questions in a
+few lines, and an agent that opened one of those files paid thousands of tokens for it. Existing
+copies are removed on the next run.
+
+### Features, not layers
+
+A directory layer (`Http`, `Models`, `Services`) describes the framework, which a model already
+knows. The index additionally assigns every file a **feature** — the business entity it belongs to,
+derived from the project's model classes: `Teacher` gathers the model, `TeacherController`,
+`TeacherService`, the Filament resource, the `teachers` migrations, and their tests. That vocabulary
+drives `brief`, `feature`, `find` ranking, and the project card.
+
+### The project card
+
+`ai-dev .` writes a ~300-token card into `AGENTS.md`, just below the managed block:
+
+```text
+shop: Laravel, Filament, Blade (laravel 12, php ^8.2)
+quality: tests pest · fmt pint — run: composer test
+features (entity: layers · table · relations · routes):
+  Order: ctrl filament model svc migr · table orders · hasMany OrderItem · routes orders/*
+  …
+entry: routes/api.php · filament · commands
+hubs (most-called): OrderService · Order
+```
+
+It is the always-on answer to "what is this project?" — no tool call, no exploration. It carries no
+counts, so it only changes when the project's shape does (a new entity, a new entry point), which
+keeps it stable in git and in the prompt cache. `CLAUDE.md` imports `AGENTS.md` (`@AGENTS.md`), so
+Claude Code loads both with the session.
 
 **Stack detection** (persisted in `manifest.json["stack"]`, printable via `--print-stack`): Laravel,
 Livewire, Filament, Horizon, Inertia, Blade, Sanctum/Passport, tenancy packages, Symfony, WordPress
 (site / plugin repo / theme repo, block themes, WooCommerce), Pest/PHPUnit, PHPStan/Larastan/Psalm,
 Pint/PHP-CS-Fixer, composer scripts, PSR-4 roots.
 
-**Incremental by design.** SHA-256 per file; unchanged files are reused, ignored directories
-(`vendor/`, `node_modules/` — at any depth — `.git/`, WP core, build output) are pruned during the
-walk. **Deterministic output**: no timestamps, no machine paths — safe to commit and share.
+**Incremental and self-refreshing.** An unchanged project is detected by one directory walk
+comparing `(mtime, size)` — no hashing, no parsing, no writes (~50 ms on a 160-file app). Changed
+files are re-hashed and re-parsed individually. That is cheap enough that `ai-dev query`,
+`ai-dev verify`, and the MCP server all do it before answering, so **there is no "rebuild the index"
+step for an agent to remember** (opt out with `--no-refresh` / `AI_DEV_NO_REFRESH=1`). A query never
+creates an index in a directory that has none. Ignored directories (`vendor/`, `node_modules/` — at
+any depth — `.git/`, WP core, build output, minified bundles, a Laravel app's `public/` assets) are
+pruned during the walk. **Deterministic output**: no timestamps, no machine paths — safe to commit.
 
-Full rebuild: `ai-dev-project-index . --full`.
+Full rebuild: `ai-dev --full .`.
 
 ## `ai-dev query` — tier-0 lookups
 
 One cheap command instead of a read chain:
 
 ```bash
-ai-dev query map                        # stack + tooling + domains, ultra-compact
-ai-dev query symbol UserController      # path:line, kind, visibility, owning class, attributes
+ai-dev query brief                      # the whole project on one screen (~500 tokens)
+ai-dev query find "refund partial order"     # START HERE: task -> ranked files + exact symbol ranges
+ai-dev query context "refund partial order"  # find + the top method bodies, under one token budget
+ai-dev query feature Order              # every file of one entity + routes, columns, relations
 ai-dev query api RefundService          # every public signature + line range + summary — no bodies
 ai-dev query snippet RefundService::refund   # only the lines that symbol occupies
-ai-dev query callers OrderService::refund    # every file that calls it (edit impact)
+ai-dev query impact OrderService::refund     # callers (method + line), routes, tests
+ai-dev query callers OrderService::refund    # callers only
+ai-dev query symbol UserController      # path:line, kind, visibility, owning class, attributes
 ai-dev query route orders               # matching routes with names and handlers
 ai-dev query hook rest                  # WordPress hooks/CPTs/REST routes
-ai-dev query file app/Models/Order.php  # one file's full brief (symbols, relations, tests)
-ai-dev query domain Billing             # key files, routes, tables, tests of one domain
+ai-dev query file app/Models/Order.php  # one file's brief (symbols, relations, tests)
+ai-dev query domain Http                # one directory layer: key files, routes, tables, tests
 ai-dev query table orders               # columns (from migrations) + files touching the table
 ai-dev query env STRIPE_KEY             # files using an env/config key
+ai-dev query rules app/Models/Order.php # which .ai/rules files apply to a path
+ai-dev query map                        # stack + tooling + areas + feature names, ultra-compact
 ```
 
-All subcommands accept `--json`, `--limit N`, `--project PATH`. Query never writes anything.
+All subcommands accept `--json`, `--limit N`, `--budget TOKENS`, `--project PATH`, `--no-refresh`.
+Every answer has a hard token ceiling (500; `brief` 700; `context` 1500) and degrades in steps —
+full → no docblocks → names only → truncated with a count of what was cut — never silently.
+
+### Read only the files the task touches
+
+`find` turns a free-text task into the answer to "where do I work?":
+
+```text
+$ ai-dev query find "login otp"
+find login otp — top 4 of 9 matching files
+app/Http/Controllers/Api/AuthController.php  (ctrl)
+  79-118  login(Request $request)  — Login and get token.
+  login calls: UserService::authenticate [app/Services/UserService.php:37-55]; …
+routes/api.php  (routes)
+  route POST /auth/login -> AuthController@login
+app/Services/OtpService.php  (svc)
+  48-74  requestOtp(string $identifier, string $type): array  — Request an OTP.
+```
+
+- **What it matches.** Names, paths, features, docblock summaries, routes, tables — and the most
+  frequent identifier words *inside each method body*, so a task word that only appears in the
+  implementation (a column, a called method) still lands. Words match exactly or by shared prefix
+  (`refunding` ~ `refund`). Everything is **IDF-weighted**, files covering more of the task's words
+  beat single-word hits, and tests rank low unless the task is about tests.
+- **The chain.** The best hit lists the project methods it calls with their ranges, and a route row
+  resolves its handler — controller → service in one answer.
+- **Honest when it does not know.** If no file covers half the task's words the header says
+  `WEAK MATCH`, the list shrinks to three files, and words the index has never seen are named
+  (`not in the index: refund`) — instead of a confident list of wrong files.
+- **Paid for once.** The path is a header row; method rows carry only `range  name(signature)`.
+
+`context` takes the same ranking and inlines the top method bodies (never whole classes; blank and
+comment-only lines dropped, line numbers kept) until its budget is spent, listing the rest as ranges.
+
+`impact` is the edit-safety lookup. Call edges are stored **per method** and receivers are resolved
+through typed properties, promoted constructor parameters, and typed arguments, so the dominant
+Laravel shape — `$this->orders->refund($order)` — resolves to `OrderService::refund`:
+
+```text
+$ ai-dev query impact OrderService::refund
+impact OrderService::refund(Order $order): bool  [app/Services/OrderService.php:9-13]
+callers (1):
+  app/Http/Controllers/OrderController.php:8  OrderController::refund
+tests: tests/Feature/OrderControllerTest.php
+```
+
+Calls through untyped receivers are listed as `(receiver type unknown)` rather than dropped.
 
 ### The declaration layer
 
@@ -223,7 +313,7 @@ RefundService::refund(Order $order, ?int $cents = null, bool $notify = true): Re
   [app/Services/RefundService.php:13-20] — Refunds an order and emits the OrderRefunded event.
 ```
 
-Measured on a 60-method class: reading the file costs ~3,095 tokens; `ai-dev query snippet` costs ~104 (**97% less**), and `ai-dev query api` describes the entire class for ~767.
+Measured on a 60-method class: reading the file costs ~3,095 tokens; `ai-dev query snippet` costs ~104 (**97% less**), and `ai-dev query api` describes the first 20 methods for ~313. Run `ai-dev bench` for the same numbers on your own project.
 
 Structural scanning runs on a string/comment-masked copy of the source, so a `}` inside a string or a `;` inside a comment cannot corrupt a range — most of an AST parser's reliability without requiring PHP to be installed.
 
@@ -241,18 +331,21 @@ Cursor — `.cursor/mcp.json`:
 {"mcpServers": {"ai-dev": {"command": "ai-dev-mcp", "args": ["--project", "."]}}}
 ```
 
-It exposes 10 read-only tools: `project_map`, `find_symbol`, `list_api`, `read_symbol`, `find_callers`, `find_route`, `find_hook`, `describe_file`, `describe_domain`, `describe_table`. The tool set is deliberately small and fixed — your project's symbols are *data returned by* these tools, never one tool declaration per symbol, which would push thousands of declarations into every request and wreck both the token budget and tool-selection accuracy. The server never writes to the project and never rebuilds the index; it reports staleness and tells you to run `ai-dev .`.
+It exposes 16 tools: `project_brief`, `locate` and `task_context` (the task-driven `find`/`context`), `describe_feature`, `list_api`, `read_symbol`, `change_impact`, `find_callers`, `find_symbol`, `find_route`, `find_hook`, `describe_file`, `describe_domain`, `describe_table`, `rules_for`, `project_map`. The tool set is deliberately small and fixed — your project's symbols are *data returned by* these tools, never one tool declaration per symbol, which would push thousands of declarations into every request and wreck both the token budget and tool-selection accuracy. The server never touches project source; it keeps the index current by re-parsing changed files before a lookup (checked at most every two seconds; an unchanged project costs one stat walk and writes nothing).
 
 ## Mandatory agent behavior
 
 Every agent working in a project is expected to:
 
-1. Run `ai-dev .` (also applies pending kit updates).
-2. Try `ai-dev query` for exact lookups (tier 0).
-3. Read `PROJECT_MAP.md`, then only the relevant `DOMAINS/*.md` — stop as soon as the work is located.
-4. Grep single lines from `SYMBOLS.jsonl` when query is not enough — never read it whole.
-5. Open `ROUTES.md`/`SCHEMA.md`/`FRAMEWORK.md`/`HOOKS.md`/`RELATIONS.md`/`FILES.md` on demand only.
-6. Open the real source when the index data is missing, stale, or sensitive; refresh after changes.
+1. Start from the project card in `AGENTS.md` instead of exploring (`ai-dev query brief` for more).
+2. Run `ai-dev query find "<task>"` and read only the ranges it returns; on `WEAK MATCH`, rephrase
+   with the card's vocabulary.
+3. Use `feature` / `api` / `snippet` instead of opening files, and `impact` before changing a
+   signature or behavior.
+4. Read only the rule files `ai-dev query rules <path>` lists for the file being edited.
+5. Open `ROUTES.md`/`SCHEMA.md`/`FRAMEWORK.md`/`HOOKS.md` on demand only; never read `SYMBOLS.jsonl` whole.
+6. Open the real source when the index data is missing or sensitive, and pass `ai-dev verify`
+   before reporting done. No refresh step: queries and the gate re-index changed files themselves.
 
 The index is explicitly **not** authoritative for security, payments, authorization, tenancy,
 concurrency, migrations, destructive operations, or production incidents.

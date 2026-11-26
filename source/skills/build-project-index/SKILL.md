@@ -5,23 +5,17 @@ description: Create or incrementally update the project-local code intelligence 
 # Build Project Index
 
 ## Automatic usage
-Run at the start of work in every repository:
+The index refreshes itself: every `ai-dev query` re-parses changed files first (one stat walk when nothing changed). Run the full pipeline only on first setup or after a kit update:
 
 ```bash
-ai-dev-project-index .
-```
-
-If project adapters are missing, initialize them first:
-
-```bash
-ai-dev-init .
+ai-dev .
 ```
 
 ## Read order (tiered — stop as soon as the work is located)
-1. `.ai/project-index/PROJECT_MAP.md` — stack, domains, entry points, key files. Often enough on its own.
-2. The one relevant `.ai/project-index/DOMAINS/<domain>.md`.
-3. Exact symbol/route lookups: grep a single line from `.ai/project-index/SYMBOLS.jsonl` (one JSON record per file) — never read it whole.
-4. On demand only: `ROUTES.md` (routing questions), `RELATIONS.md` (dependency tracing), `FILES.md` (full inventory).
+1. The project card in `AGENTS.md` — stack, business features, entry points. `ai-dev query brief` for the full version.
+2. `ai-dev query find "<task>"` — the files and line ranges the task touches.
+3. `ai-dev query feature <Entity>` / `api <Class>` / `snippet <Class::method>` / `impact <Class::method>`.
+4. On demand only: `PROJECT_MAP.md`, `ROUTES.md` (routing), `SCHEMA.md` (database), `FRAMEWORK.md` (events, policies, queues).
 5. Real source files required by the current task.
 
 ## Full rebuild
@@ -32,8 +26,4 @@ ai-dev-project-index . --full
 ```
 
 ## Completion
-After meaningful source changes:
-
-```bash
-ai-dev-project-index .
-```
+Nothing to do — the next `ai-dev query` or `ai-dev verify` picks up source changes. Run `ai-dev .` when models or routes changed, so the project card in `AGENTS.md` is regenerated.

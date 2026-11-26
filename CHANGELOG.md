@@ -1,5 +1,92 @@
 # Changelog
 
+## 1.9.0
+
+**Understand the project first, then pay less for every answer.** Measured on a 163-file
+Laravel + Filament app (`ai-dev bench`, tokens = bytes/4): orientation costs ~537 tokens (`brief`)
+instead of ~4,300 for the generated maps; always-on rules drop from ~1,996 to ~1,393 tokens; the
+expected file is in the top 3 for 100% of 40 generated tasks (ranked first for 75% — an upper bound,
+since those tasks come from the index's own docblocks and names).
+
+Understanding
+- **Features.** Every file is assigned the business entity it belongs to, derived from the model
+  classes — `Teacher` gathers its model, controller, service, Filament resource, migrations, tests.
+  Directory layers (`Http`, `Models`) remain as `domain`, but they describe the framework.
+- **`ai-dev query brief` (new)** — stack and versions, each feature with its layers, table,
+  relations and routes, entry points, most-called classes, entity-less shared services.
+- **Project card in `AGENTS.md`** — a ~300-token, count-free version of the brief, written below the
+  managed block by `ai-dev .`. Always in context, so orientation costs no tool call.
+  `CLAUDE.md` now imports `AGENTS.md` (`@AGENTS.md`) instead of telling the agent to go read it.
+- **`ai-dev query feature <Entity>` (new)** — one entity's files, routes, table columns, relations.
+
+Smarter lookups
+- **`find` matches method bodies and prefixes.** The index stores the most frequent identifier words
+  of each body; `refunding` matches `refund`.
+- **`find` says when it does not know.** `WEAK MATCH` plus `not in the index: <words>` replaces a
+  confident list of wrong files (previously `find "order payment refund"` on an app with no orders
+  returned one unrelated method with no warning).
+- **`find` follows the chain** — the best hit lists the project methods it calls, with ranges.
+- **Call graph is per method and resolves receivers** through typed properties, promoted constructor
+  params, and typed arguments. `$this->orders->refund()` was previously not recorded at all.
+- **`ai-dev query impact <Class::method>` (new)** — callers (method + line), routes, tests.
+  `callers` now returns methods with lines instead of files.
+- **`ai-dev query rules <path>` (new)** — the `.ai/rules` files that apply to a path.
+
+Fewer tokens
+- **Grouped output.** `file`, `api`, and `find` print a path once and then `range  name(signature)`
+  rows. `file` on a 480-line controller: 1,275 → 583 bytes.
+- **`find` no longer collapses to names-only.** It keeps fewer, better rows (files near the top
+  score; four symbols for the best file, two for the rest) and degrades full → no docs → names.
+- **No manual refresh.** `ai-dev query`, `ai-dev verify`, and the MCP server re-index changed files
+  before answering; an unchanged project costs one stat walk (~50 ms) and writes nothing.
+  `--no-refresh` / `AI_DEV_NO_REFRESH=1` opt out. A query never creates an index where none exists.
+- **`ai-dev .` prints one line** (`-v` for the full report); warnings and migration notices still show.
+- **Always-on rules ≤1,400 tokens** (was ≤2,000): `10-minimal-change` rewritten at 70% of its size
+  with every rule kept; `05-agent-model-router` is now attached on demand instead of always.
+- **`FILES.md`, `RELATIONS.md`, `DOMAINS/*.md` are no longer generated** and are removed on the next
+  run — `query file|feature|domain|impact` answer the same questions in a few lines.
+  `PROJECT_MAP.md` is now the brief plus entry points and the legend.
+- Laravel `public/` assets and `*.min.js` are no longer indexed; a Blade file directly in
+  `resources/views/` no longer becomes its own domain; `Filament`/`filament` are one domain.
+
+Measurement
+- **`ai-dev bench` (new)** — always-on cost, `brief` vs maps, file read vs `snippet`/`api`, and
+  `find` accuracy on generated tasks or your own (`--tasks`, lines of `task => path/fragment`).
+- MCP: `project_brief`, `describe_feature`, `change_impact`, `rules_for` (16 tools total).
+
+Upgrade notes
+- Index format 1.6.0: the first run after upgrading rebuilds the index.
+- Anything that read `FILES.md`, `RELATIONS.md`, or `DOMAINS/*.md` directly must switch to
+  `ai-dev query`. Per-domain rule stubs now point at `ai-dev query domain <name>`.
+- Record shape: file-level `calls` moved onto each function symbol; `--json` for `find` is now
+  `{weak, missing, files}` and `callers` rows carry `line`/`caller`/`resolved`.
+- Projects that had a root Blade file as a "domain" keep its (now unused) `65-domain/<name>/` stub.
+
+## 1.8.0
+
+**Read only what the task touches.** Every lookup so far needed the agent to already know a name —
+a class, a route, a domain. To find that name it still walked `PROJECT_MAP.md` → a domain map →
+source files. This release answers "where do I work?" directly from the task text.
+
+- **`ai-dev query find "<task>"` (new): task → ranked files and exact symbol line ranges**, plus the
+  matching routes and each file's tests. IDF-weighted over names, paths, docblock summaries, routes,
+  and tables, so ubiquitous words carry little weight; multi-term coverage beats single-word hits;
+  test files rank low unless the task is about tests. A type row is dropped when its methods
+  already matched — no tokens spent on `class X` next to `X::refund`.
+- **`ai-dev query context "<task>"` (new): `find` plus the source of the best-matching methods**,
+  packed under one budget (default 1500 tokens). Inlines function bodies only — never a whole
+  class — and lists what did not fit as ranges to read only if needed.
+- **MCP: `locate` and `task_context`** expose the two as native tools (12 tools total).
+- **`--budget TOKENS` now exists.** The per-answer ceiling was documented in code and in truncation
+  hints ("raise --budget") but the flag was never wired up.
+- **Every symbol row carries its end line** (`path:9-14`, not `path:9`) in `symbol` and `file`
+  output, so a range read replaces a whole-file read.
+- **`snippet` names same-named symbols** it did not pick (`also named refund: OrderTable::refund …`),
+  so an ambiguous name costs one line instead of a wrong read and a re-read.
+- **`table` output is budgeted** like every other answer.
+- `AGENTS.md`, the Copilot adapter, and `00-core/project-navigation.mdc` now make `find` step one.
+  The always-on budget still holds (≤2000 tokens).
+
 ## 1.7.0
 
 **Enforcement.** The kit has always *told* agents not to write N+1 queries; nothing could tell

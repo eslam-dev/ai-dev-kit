@@ -4,36 +4,12 @@ alwaysApply: true
 ---
 # Minimal Change Discipline
 
-The size of the diff must match the size of the request. A one-line problem gets a one-line fix.
+The diff must match the size of the request: a one-line problem gets a one-line fix.
 
-## Default scope
-
-- **1 file** is the default. Touch a second file only when the project's existing pattern clearly requires it (e.g. Form Request + controller, migration + model).
-- **Before exceeding 3 files**, stop and state why — breadth must be deliberate, never accidental.
-- **Never scaffold** a new module, layer, or folder tree for a trivial fix. If the answer fits where the code already lives, put it there.
-
-## Edit in place
-
-- Use targeted replacements. Never rewrite or regenerate a whole file to change part of it.
-- Never reorder, reformat, or restructure code you were not asked to touch.
-- Never extract a new class/helper/service "for cleanliness" during a bug fix or one-field change.
-
-## Do not create files for small work
-
-No new class, helper, service, action, DTO, repository, wrapper, config file, trait, or `utils` module when the change fits an existing file. A new file needs a reason you can state in one sentence.
-
-## No unrequested side artifacts
-
-Do not add README updates, summary/notes/migration files, changelog entries, examples, ADRs, or scratch files unless the task asked for them or the project's own convention requires them.
-
-## No drive-by changes
-
-No import reordering, renaming, style fixes, dependency bumps, or "while I'm here" refactors in unrelated code. If you spot a real problem outside scope, report it — do not fix it silently.
-
-## Reuse before adding
-
-Check the project index (`ai-dev query`) for an existing function, pattern, or rule that already covers the need before writing anything new.
-
-## Prove the scope before finishing
-
-Review the final diff: every touched file and every changed line must trace directly to the request. Revert whatever does not.
+- **Scope:** one file by default; a second only when the project's existing pattern requires it (Form Request + controller, migration + model). Before exceeding three files, stop and state why.
+- **Edit in place:** targeted replacements only. Never rewrite, regenerate, reorder, or reformat a file to change part of it.
+- **No new files for small work:** no new class, helper, service, action, DTO, repository, trait, config, or module when the change fits an existing file, and never a scaffolded layer or folder tree for a trivial fix. A new file needs a one-sentence reason.
+- **No side artifacts:** no README updates, summary/notes files, changelog entries, examples, or ADRs unless the task or the project's convention asks for them.
+- **No drive-by changes:** no import reordering, renames, style fixes, dependency bumps, or "while I'm here" refactors. Report a real out-of-scope problem; do not fix it silently.
+- **Reuse first:** check `ai-dev query find` for an existing function or pattern before writing a new one.
+- **Prove it:** review the final diff — every touched file and changed line must trace to the request. Revert whatever does not.

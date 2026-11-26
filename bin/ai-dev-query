@@ -1,42 +1,75 @@
 #!/usr/bin/env python3
-"""ai-dev-query — side-effect-free exact lookups over .ai/project-index/.
+"""ai-dev-query — exact, budgeted lookups over .ai/project-index/.
 
-Answers in a few lines what would otherwise cost a tiered read chain:
-  ai-dev-query symbol UserController        # where is it? (path:line, owner)
-  ai-dev-query api RefundService            # callable surface: signatures + ranges, no bodies
+Answers in a few lines what would otherwise cost a chain of file reads:
+  ai-dev-query brief                         # the whole project on one screen
+  ai-dev-query find "refund partial order"   # task -> ranked files + exact symbol ranges
+  ai-dev-query context "refund partial order"  # find + the top method bodies, one budget
+  ai-dev-query feature Order                 # every file of one business entity
+  ai-dev-query api RefundService             # callable surface: signatures + ranges, no bodies
   ai-dev-query snippet RefundService::refund # only the lines that symbol occupies
-  ai-dev-query callers OrderService::refund  # every file that calls it (edit-impact)
-  ai-dev-query route orders                 # routes matching a substring
-  ai-dev-query hook rest                    # WordPress hooks/CPTs/REST routes
-  ai-dev-query file app/Models/Order.php    # one file's full brief
-  ai-dev-query domain Billing               # domain brief (key files, routes, tables)
-  ai-dev-query table orders                 # columns + files touching the table
-  ai-dev-query env STRIPE_KEY               # files using an env/config key
-  ai-dev-query map                          # stack + domains, ultra-compact
+  ai-dev-query impact OrderService::refund   # callers (method + line), routes, tests
+  ai-dev-query callers OrderService::refund  # callers only
+  ai-dev-query symbol UserController         # where is it? (path:line, owner)
+  ai-dev-query route orders                  # routes matching a substring
+  ai-dev-query hook rest                     # WordPress hooks/CPTs/REST routes
+  ai-dev-query file app/Models/Order.php     # one file's brief
+  ai-dev-query domain Http                   # a directory layer's brief
+  ai-dev-query table orders                  # columns + files touching the table
+  ai-dev-query env STRIPE_KEY                # files using an env/config key
+  ai-dev-query rules app/Models/Order.php    # which .ai/rules files apply to a path
+  ai-dev-query map                           # stack + areas, ultra-compact
 
-Never indexes or writes anything. If the index is missing or stale it prints
-one line telling the caller to run `ai-dev .`.
+The index refreshes itself: before answering, changed source files are
+re-parsed (one stat walk when nothing changed), so there is no manual
+"rebuild the index" step. Disable with --no-refresh or AI_DEV_NO_REFRESH=1.
 """
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
+import importlib.util
 import json
+import math
+import os
 import re
 import sys
 from pathlib import Path
 
+_INDEXER = None
+
+
+def indexer():
+    """The sibling ai-dev-project-index script as a module (it has no .py suffix)."""
+    global _INDEXER
+    if _INDEXER is None:
+        path = Path(__file__).resolve().parent / "ai-dev-project-index"
+        spec = importlib.util.spec_from_loader(
+            "ai_dev_project_index",
+            importlib.machinery.SourceFileLoader("ai_dev_project_index", str(path)),
+        )
+        _INDEXER = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_INDEXER)
+    return _INDEXER
+
+
 def supported_version() -> str:
     """The index format this build understands — read from the sibling indexer
     so the two can never drift out of sync on a format bump."""
-    indexer = Path(__file__).resolve().parent / "ai-dev-project-index"
+    return indexer().VERSION
+
+
+def refresh(root: Path) -> None:
+    """Re-index changed files before answering. Only an already-indexed project
+    is touched: a query never creates an index in a directory that has none."""
+    if os.environ.get("AI_DEV_NO_REFRESH"):
+        return
+    if not (root / ".ai/project-index/manifest.json").exists():
+        return
     try:
-        for line in indexer.read_text(encoding="utf-8").splitlines()[:40]:
-            m = re.match(r'^VERSION\s*=\s*"([^"]+)"', line)
-            if m:
-                return m.group(1)
-    except OSError:
-        pass
-    return "1.5.0"
+        indexer().build(root)
+    except Exception:
+        pass  # read-only checkout, racing writer, ... — answer from what is there
 
 
 SUPPORTED_VERSION = None  # resolved lazily in load_records()
@@ -53,6 +86,9 @@ KEY_FILE_PRIORITY = [
 
 BUDGET = 500  # hard per-answer token ceiling; set from --budget in main()
 TOKEN_BYTES = 4  # cheap, stable bytes-per-token estimate
+CONTEXT_BUDGET = 1500  # `context` inlines code, so it gets a larger default ceiling
+BRIEF_BUDGET = 700  # `brief` is read once per session
+TYPE_KINDS = {"class", "interface", "trait", "enum"}
 
 
 def fail(msg: str) -> None:
@@ -60,22 +96,28 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 
-def emit(header: str, rows: list[str], hint: str = "", compact: list[str] | None = None) -> None:
+def emit(header: str, rows: list[str], hint: str = "", compact: list[str] | None = None,
+         ladder: list[tuple[str, list[str]]] | None = None) -> None:
     """Print at most BUDGET tokens, degrading gracefully and saying what was cut.
 
-    Ladder: full rows -> compact rows (when the caller supplies them) -> as many
+    Ladder: full rows -> each smaller rendering the caller supplies -> as many
     rows as fit, plus a footer naming how many were omitted. Never silently
     truncates: a trimmed answer that looks complete is worse than a short one.
     """
     limit = BUDGET * TOKEN_BYTES
     head = (header + "\n") if header else ""
+    steps = [("", rows)] + list(ladder or [])
+    if compact:
+        steps.append(("  [compact: signatures only]", compact))
 
     def size(rs: list[str]) -> int:
         return len(head) + sum(len(r) + 1 for r in rs)
 
-    chosen, tag = rows, ""
-    if size(rows) > limit and compact:
-        chosen, tag = compact, "  [compact: signatures only]"
+    chosen, tag = steps[-1][1], steps[-1][0]
+    for step_tag, step_rows in steps:
+        if size(step_rows) <= limit:
+            chosen, tag = step_rows, step_tag
+            break
 
     if size(chosen) <= limit:
         if header:
@@ -98,11 +140,13 @@ def emit(header: str, rows: list[str], hint: str = "", compact: list[str] | None
     for row in kept:
         print(row)
     omitted = len(chosen) - len(kept)
-    note = f"… {omitted} of {len(chosen)} results omitted to stay under {BUDGET} tokens"
+    note = f"… {omitted} of {len(chosen)} rows omitted to stay under {BUDGET} tokens"
     print(f"{note} — {hint}" if hint else note)
 
 
-def load_records(root: Path) -> list[dict]:
+def load_records(root: Path, fresh: bool = True) -> list[dict]:
+    if fresh:
+        refresh(root)
     index = root / ".ai/project-index/SYMBOLS.jsonl"
     if not index.exists():
         fail("index missing — run `ai-dev .` first")
@@ -126,7 +170,8 @@ def load_records(root: Path) -> list[dict]:
 
 
 def sym_line(rec: dict, sym: dict) -> str:
-    loc = f"{rec['path']}:{sym.get('line', '?')}"
+    # The end line lets a caller read exactly that range instead of the file.
+    loc = f"{rec['path']}:{sym.get('line', '?')}" + (f"-{sym['end']}" if sym.get("end") else "")
     owner = f" (in {sym['class']})" if sym.get("class") else ""
     vis = f" {sym['visibility']}" if sym.get("visibility") else ""
     attrs = f" #[{','.join(sym['attrs'])}]" if sym.get("attrs") else ""
@@ -180,6 +225,14 @@ def cmd_routes(records, term, limit, as_json, wp=False):
     emit("", rows, hint="narrow the search term", compact=compact)
 
 
+def span(sym: dict) -> str:
+    return f"{sym.get('line', '?')}" + (f"-{sym['end']}" if sym.get("end") else "")
+
+
+def strip_param_names(sig: str) -> str:
+    return re.sub(r"\s*[$][A-Za-z_]\w*(\s*=\s*[^,)]+)?", "", sig)
+
+
 def cmd_file(records, term, limit, as_json):
     low = term.lower()
     rec = next((r for r in records if r["path"].lower() == low), None) \
@@ -189,56 +242,43 @@ def cmd_file(records, term, limit, as_json):
     if as_json:
         print(json.dumps(rec, ensure_ascii=False))
         return
-    rows = [f"  {sym_line(rec, sym)}" for sym in rec.get("symbols", [])[:limit]]
-    rows += [f"  route: {r['method']} {r['uri']} -> {r['handler']}" for r in rec.get("routes", [])]
-    rows += [f"  {r['kind']}: {r['type']} {r['target']}" for r in rec.get("relations", [])[:10]]
+    # The path is printed once, in the header — rows carry only line ranges.
+    rows, compact, props = [], [], []
+    for sym in rec.get("symbols", []):
+        if sym["kind"] == "prop":
+            props.append(sym["name"])
+            continue
+        if sym["kind"] == "function":
+            vis = sym.get("visibility", "public")
+            mark = "" if vis == "public" else f"{vis} "
+            attrs = f" #[{','.join(sym['attrs'])}]" if sym.get("attrs") else ""
+            rows.append(f"  {span(sym)}  {mark}{sym['name']}{sym.get('sig', '()')}{attrs}")
+            compact.append(f"  {span(sym)}  {mark}{sym['name']}")
+        else:
+            rows.append(f"  {span(sym)}  {sym['kind']} {sym['name']}")
+            compact.append(rows[-1])
+    rows, compact = rows[:limit], compact[:limit]
+    tail = []
+    if props:
+        tail.append(f"  props: {', '.join(props[:20])}")
+    tail += [f"  route: {r['method']} {r['uri']} -> {r['handler']}" for r in rec.get("routes", [])[:limit]]
+    rels = [f"{r['type']} {r['target']}" for r in rec.get("relations", [])[:10]]
+    if rels:
+        tail.append(f"  relations: {'; '.join(rels)}")
     if rec.get("tables"):
-        rows.append(f"  tables: {', '.join(rec['tables'])}")
+        tail.append(f"  tables: {', '.join(rec['tables'])}")
     if rec.get("tested_by"):
-        rows.append(f"  tested by: {', '.join(rec['tested_by'])}")
+        tail.append(f"  tested by: {', '.join(rec['tested_by'])}")
     if rec.get("env_keys"):
-        rows.append(f"  env: {', '.join(rec['env_keys'])}")
-    emit(f"{rec['path']}  ({rec['responsibility']}, domain {rec['domain']})", rows,
-         hint=f"drill in with: ai-dev query snippet <Class::method>")
+        tail.append(f"  env: {', '.join(rec['env_keys'])}")
+    where = f"{rec['responsibility']}, {rec['domain']}" + (f", feature {rec['feature']}" if rec.get("feature") else "")
+    emit(f"{rec['path']}  ({where})", rows + tail,
+         hint="drill in with: ai-dev query snippet <Class::method>", compact=compact + tail)
 
 
-def cmd_domain(records, term, limit, as_json):
-    low = term.lower()
-    members = [r for r in records if r.get("domain", "").lower() == low]
-    if not members:
-        domains = sorted({r.get("domain", "") for r in records})
-        fail(f"no domain '{term}' — domains: {', '.join(domains)}")
-    priority = {code: i for i, code in enumerate(KEY_FILE_PRIORITY)}
-    ranked = sorted(members, key=lambda r: (priority.get(r["responsibility"], 99), r["path"]))
-    if as_json:
-        print(json.dumps([r["path"] for r in ranked], ensure_ascii=False))
-        return
-    rows, compact = ["key files:"], ["key files:"]
-    for rec in ranked[:limit]:
-        syms = ", ".join(s["name"] for s in rec.get("symbols", [])[:5])
-        rows.append(f"  {rec['path']} ({rec['responsibility']}){': ' + syms if syms else ''}")
-        compact.append(f"  {rec['path']} ({rec['responsibility']})")
-    routes = [(r, rt) for r in members for rt in r.get("routes", [])]
-    if routes:
-        rows.append("routes/entry points:")
-        compact.append("routes/entry points:")
-        for _, rt in routes[:limit]:
-            rows.append(f"  {rt['method']} {rt['uri']} -> {rt['handler']}")
-            compact.append(f"  {rt['method']} {rt['uri']}")
-    tables = sorted({t for r in members for t in r.get("tables", [])})
-    if tables:
-        rows.append(f"tables: {', '.join(tables)}")
-    tests = sorted({t for r in members for t in r.get("tested_by", [])})
-    if tests:
-        rows.append(f"tests: {', '.join(tests[:10])}")
-    emit(f"domain {members[0]['domain']} — {len(members)} files", rows,
-         hint="narrow with: ai-dev query api <Class> or file <path>", compact=compact)
-
-
-def cmd_table(records, term, limit, as_json):
-    low = term.lower()
+def table_columns(records, table: str) -> dict[str, str]:
     columns: dict[str, str] = {}
-    files = []
+    low = table.lower()
     for rec in sorted(records, key=lambda r: r["path"]):
         for block in rec.get("schema", []):
             if block["table"].lower() == low:
@@ -246,20 +286,82 @@ def cmd_table(records, term, limit, as_json):
                     columns[col["name"]] = col["type"]
                 for drop in block.get("drops", []):
                     columns.pop(drop, None)
-        if any(t.lower() == low for t in rec.get("tables", [])):
-            files.append(rec["path"])
+    return columns
+
+
+def cmd_group(records, term, limit, as_json, key="domain"):
+    """Brief of one directory layer (`domain`) or one business entity (`feature`)."""
+    low = term.lower()
+    names = sorted({r.get(key, "") for r in records if r.get(key)})
+    target = next((n for n in names if n.lower() == low), None)
+    if target is None:
+        near = [n for n in names if low in n.lower()]
+        target = near[0] if len(near) == 1 else None
+    if target is None:
+        if key == "feature" and not names:
+            fail("no features detected (no model classes) — use `ai-dev query domain <name>` or `find`")
+        fail(f"no {key} '{term}' — {key}s: {', '.join(names)}")
+    members = [r for r in records if r.get(key) == target]
+    priority = {code: i for i, code in enumerate(KEY_FILE_PRIORITY)}
+    ranked = sorted(members, key=lambda r: (priority.get(r["responsibility"], 99), r["path"]))
+    if as_json:
+        print(json.dumps([r["path"] for r in ranked], ensure_ascii=False))
+        return
+    rows, compact = [], []
+    for rec in ranked[:limit]:
+        methods = [s["name"] for s in rec.get("symbols", [])
+                   if s["kind"] == "function" and s.get("visibility", "public") == "public"
+                   and not s["name"].startswith("__")]
+        syms = ", ".join(methods[:8]) + (" …" if len(methods) > 8 else "")
+        rows.append(f"  {rec['responsibility']:6} {rec['path']}{': ' + syms if syms else ''}")
+        compact.append(f"  {rec['responsibility']:6} {rec['path']}")
+    tail = []
+    member_classes = {s["name"] for r in members for s in r.get("symbols", []) if s["kind"] in TYPE_KINDS}
+    member_paths = {r["path"] for r in members}
+    routes = []
+    for r in records:
+        for rt in r.get("routes", []):
+            handler_cls = re.split(r"[@:]", str(rt.get("handler", "")))[0].rsplit("\\", 1)[-1]
+            if (key == "domain" and r["path"] in member_paths) or handler_cls in member_classes:
+                routes.append(rt)
+    if routes:
+        tail.append("routes:")
+        tail += [f"  {rt['method']} {rt['uri']} -> {rt['handler']}" for rt in routes[:limit]]
+    tables = sorted({t for r in members if r["responsibility"] in {"model", "entity"} or key == "domain"
+                     for t in r.get("tables", [])})
+    for table in tables[: 3 if key == "feature" else 0]:
+        cols = table_columns(records, table)
+        if cols:
+            tail.append(f"table {table}: " + ", ".join(f"{n}:{t}" for n, t in list(cols.items())[:30]))
+    if key == "domain" and tables:
+        tail.append(f"tables: {', '.join(tables)}")
+    for r in members:
+        rels = [f"{x['type']} {x['target']}" for x in r.get("relations", []) if x["kind"] in {"eloquent", "doctrine"}]
+        if rels and r["responsibility"] in {"model", "entity"}:
+            tail.append(f"relations: {'; '.join(rels[:8])}")
+    tests = sorted({t for r in members for t in r.get("tested_by", [])}
+                   | {r["path"] for r in members if r["responsibility"] == "test"})
+    if tests:
+        tail.append(f"tests: {', '.join(tests[:8])}")
+    emit(f"{key} {target} — {len(members)} files", rows + tail,
+         hint="narrow with: ai-dev query api <Class> or file <path>", compact=compact + tail)
+
+
+def cmd_table(records, term, limit, as_json):
+    low = term.lower()
+    columns = table_columns(records, term)
+    files = [rec["path"] for rec in sorted(records, key=lambda r: r["path"])
+             if any(t.lower() == low for t in rec.get("tables", []))]
     if not columns and not files:
         fail(f"no table matching '{term}'")
     if as_json:
         print(json.dumps({"table": term, "columns": columns, "files": files[:limit]}, ensure_ascii=False))
         return
-    print(f"table {term}")
-    if columns:
-        print("  columns: " + ", ".join(f"{n}:{t}" for n, t in columns.items()))
+    rows = ["  columns: " + ", ".join(f"{n}:{t}" for n, t in columns.items())] if columns else []
     if files:
-        print("  used by:")
-        for f in files[:limit]:
-            print(f"    {f}")
+        rows.append("  used by:")
+        rows += [f"    {f}" for f in files[:limit]]
+    emit(f"table {term}", rows, hint="lower --limit")
 
 
 def cmd_env(records, term, limit, as_json):
@@ -321,9 +423,9 @@ def cmd_api(records, term, limit, as_json):
                 continue
             owner = sym.get("class") or Path(rec["path"]).stem
             entries.append({
-                "fq": f"{owner}::{sym['name']}",
-                "sig": sym.get("sig", "()"),
-                "loc": f"{rec['path']}:{sym['line']}" + (f"-{sym['end']}" if sym.get("end") else ""),
+                "fq": f"{owner}::{sym['name']}", "name": sym["name"], "owner": owner,
+                "sig": sym.get("sig", "()"), "path": rec["path"], "span": span(sym),
+                "loc": f"{rec['path']}:{span(sym)}",
                 "doc": sym.get("doc", ""),
             })
     if as_json:
@@ -332,42 +434,122 @@ def cmd_api(records, term, limit, as_json):
     if not entries:
         fail(f"{scope}: no public methods indexed")
     shown = entries[:limit]
-    rows = [
-        f"  {e['fq']}{e['sig']}  [{e['loc']}]" + (f"  — {e['doc']}" if e["doc"] else "")
-        for e in shown
-    ]
-    # Compact fallback: drop docblocks and parameter names, keep types.
-    compact = [
-        f"  {e['fq']}{re.sub(r'[$][A-Za-z_]\\w*(\\s*=\\s*[^,)]+)?', '', e['sig'])}  [{e['loc']}]"
-        for e in shown
-    ]
-    emit(f"{scope} — public API ({len(entries)} methods)", rows,
-         hint=f"query a single method: ai-dev query api {term} --limit N, or snippet <Class::method>",
-         compact=compact)
+
+    def render(doc: bool, names: bool) -> list[str]:
+        # One header row per file, then `range  method(sig)` — the path and
+        # the class name are never repeated per method.
+        out, last = [], None
+        for e in shown:
+            if e["path"] != last:
+                stem = Path(e["path"]).stem
+                out.append(e["path"] + ("" if e["owner"] == stem else f"  ({e['owner']})"))
+                last = e["path"]
+            sig = e["sig"] if names else strip_param_names(e["sig"])
+            out.append(f"  {e['span']}  {e['name']}{sig}" + (f"  — {e['doc']}" if doc and e["doc"] else ""))
+        return out
+
+    emit(f"{scope} — public API ({len(entries)} methods)", render(True, True),
+         hint=f"narrow: ai-dev query api <one Class>, or snippet <Class::method>",
+         ladder=[("  [no docs]", render(False, True))], compact=render(False, False))
 
 
-def cmd_callers(records, term, limit, as_json):
-    """Reverse call graph — every file whose body calls this symbol."""
+def find_callers(records, term):
+    """Method-level reverse call graph: [(path, line, caller, edge, resolved)]."""
     cls, _, name = term.rpartition("::")
     hits = []
     for rec in records:
-        for edge in rec.get("calls", []):
-            e_cls, _, e_name = edge.rpartition("::")
-            if e_name != name:
-                continue
-            if cls and e_cls and e_cls != cls:
-                continue
-            hits.append({"path": rec["path"], "edge": edge, "domain": rec.get("domain", "")})
-            break
+        for sym in rec.get("symbols", []):
+            for edge in sym.get("calls", []):
+                e_cls, _, e_name = edge.rpartition("::")
+                if e_name != name:
+                    continue
+                if cls and e_cls and e_cls != cls:
+                    continue
+                if sym["name"] == name and (not cls or sym.get("class") == cls):
+                    continue  # plain recursion is not a caller
+                owner = f"{sym['class']}::" if sym.get("class") else ""
+                hits.append({
+                    "path": rec["path"], "line": sym.get("line"), "caller": f"{owner}{sym['name']}",
+                    "edge": edge, "resolved": bool(e_cls) or not cls, "domain": rec.get("domain", ""),
+                })
+                break
+    hits.sort(key=lambda h: (not h["resolved"], h["path"], h["line"] or 0))
+    return hits
+
+
+def caller_rows(hits):
+    rows = [f"  {h['path']}:{h['line']}  {h['caller']}" + ("" if h["resolved"] else "  (receiver type unknown)")
+            for h in hits]
+    return rows
+
+
+def cmd_callers(records, term, limit, as_json):
+    """Reverse call graph — every method whose body calls this symbol."""
+    hits = find_callers(records, term)
     if as_json:
         print(json.dumps(hits[:limit], ensure_ascii=False))
         return
     if not hits:
-        fail(f"no indexed caller of '{term}' (unresolved dynamic calls are not tracked)")
-    emit(f"callers of {term} — {len(hits)} file(s)",
-         [f"  {h['path']}  ({h['domain']}, via {h['edge']})" for h in hits[:limit]],
-         hint="filter by domain, or raise --budget",
-         compact=[f"  {h['path']}" for h in hits[:limit]])
+        fail(f"no indexed caller of '{term}' (calls through untyped receivers are not tracked)")
+    files = len({h["path"] for h in hits})
+    emit(f"callers of {term} — {len(hits)} method(s) in {files} file(s)", caller_rows(hits[:limit]),
+         hint="use Class::method, or raise --budget",
+         compact=sorted({f"  {h['path']}" for h in hits[:limit]}))
+
+
+def cmd_impact(records, term, limit, as_json):
+    """What a change to one symbol touches: callers, routes that reach it, tests."""
+    rec, sym = find_symbol(records, term)
+    if not rec:
+        fail(f"no symbol matching '{term}'")
+    owner = sym.get("class", "")
+    fq = f"{owner}::{sym['name']}" if owner else sym["name"]
+    hits = find_callers(records, fq)
+    handlers = {f"{owner}@{sym['name']}", f"{owner}::{sym['name']}"} if owner else {sym["name"]}
+    if sym["name"] == "__invoke" or sym["kind"] in TYPE_KINDS:
+        handlers.add(owner or sym["name"])
+    routes = [rt for r in records for rt in r.get("routes", [])
+              if str(rt.get("handler", "")).rsplit("\\", 1)[-1] in handlers]
+    tests = set(rec.get("tested_by", []))
+    for h in hits:
+        caller_rec = next((r for r in records if r["path"] == h["path"]), None)
+        if caller_rec is None:
+            continue
+        if caller_rec.get("responsibility") == "test":
+            tests.add(h["path"])
+        tests.update(caller_rec.get("tested_by", [])[:2])
+    if as_json:
+        print(json.dumps({"symbol": fq, "path": rec["path"], "callers": hits[:limit],
+                          "routes": routes[:limit], "tests": sorted(tests)}, ensure_ascii=False))
+        return
+    rows = []
+    if hits:
+        rows.append(f"callers ({len(hits)}):")
+        rows += caller_rows(hits[:limit])
+    if routes:
+        rows.append(f"routes ({len(routes)}):")
+        rows += [f"  {rt['method']} {rt['uri']}" + (f"  [{rt['name']}]" if rt.get("name") else "") for rt in routes[:limit]]
+    if tests:
+        rows.append("tests: " + ", ".join(sorted(tests)[:8]))
+    if not rows:
+        rows.append("no indexed callers, routes, or tests — it may still be reached dynamically; grep before removing")
+    emit(f"impact {fq}{sym.get('sig', '')}  [{rec['path']}:{span(sym)}]", rows,
+         hint="raise --limit/--budget for the full list")
+
+
+def same_named(records, term, chosen):
+    """Other exact matches for an ambiguous name, so a wrong pick costs one line, not a re-read."""
+    cls, _, name = term.rpartition("::")
+    others = []
+    for rec in records:
+        for sym in rec.get("symbols", []):
+            if sym is chosen or sym.get("name") != name or sym.get("kind") == "prop":
+                continue
+            if cls and sym.get("class") != cls:
+                continue
+            owner = f"{sym['class']}::" if sym.get("class") else ""
+            others.append(f"{owner}{name} ({rec['path']}:{sym.get('line', '?')})")
+    return others
 
 
 def cmd_snippet(records, term, limit, as_json, root: Path, pad: int = 3):
@@ -375,6 +557,7 @@ def cmd_snippet(records, term, limit, as_json, root: Path, pad: int = 3):
     rec, sym = find_symbol(records, term)
     if not rec:
         fail(f"no symbol matching '{term}'")
+    others = [] if as_json else same_named(records, term, sym)
     start = max(1, sym["line"] - pad)
     end = sym.get("end", sym["line"]) + pad
     path = root / rec["path"]
@@ -396,22 +579,344 @@ def cmd_snippet(records, term, limit, as_json, root: Path, pad: int = 3):
     width = len(str(end))
     for i, line in enumerate(body, start):
         print(f"{str(i).rjust(width)}| {line}")
+    if others:
+        print(f"also named {sym['name']}: {'; '.join(others[:5])} — use Class::method")
+
+
+# ---------------------------------------------------------------------------
+# Task-driven relevance: `find` / `context`
+# ---------------------------------------------------------------------------
+# Turns a free-text task ("refund a partially paid order") into a ranked list
+# of the files and exact symbol ranges that matter, so an agent opens only
+# those ranges instead of exploring. Pure index data; IDF-weighted so words
+# that appear everywhere ("controller", "service") count for little.
+
+TERM_SPLIT = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+STOPWORDS = {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "from", "by", "at",
+    "is", "are", "be", "it", "its", "this", "that", "when", "then", "should", "must", "can",
+    "not", "no", "do", "does", "we", "i", "my", "our", "all", "any", "new", "add", "fix",
+    "bug", "make", "update", "change", "use", "get", "set", "php", "app", "src", "file",
+    "code", "issue", "error", "wrong", "broken", "into", "after", "before", "so", "if",
+}
+# A test file is only a first-class answer when the task is about tests.
+TEST_TERMS = {"test", "tests", "testing", "spec", "pest", "phpunit", "coverage"}
+
+
+def stem(word: str) -> str:
+    w = word.lower()
+    for suffix, repl in (("ies", "y"), ("sses", "ss"), ("ing", ""), ("ed", ""), ("es", ""), ("s", "")):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            return w[: -len(suffix)] + repl
+    return w
+
+
+def terms_of(text: str) -> set[str]:
+    return {stem(t) for t in TERM_SPLIT.split(text or "") if len(t) > 1}
+
+
+def rank(records: list[dict], task: str):
+    """Score files and their symbols against a task.
+
+    Returns (ranked, info): ranked is [(score, rec, [(s, sym)], coverage)],
+    info names the task's terms and which of them the index has never seen.
+    A term matches exactly or by shared prefix ("subscrib" ~ "subscription"),
+    in a name (strongest), a docblock, or the words of a method body (weakest).
+    """
+    wanted = {stem(t) for t in TERM_SPLIT.split(task) if len(t) > 1 and t.lower() not in STOPWORDS}
+    info = {"wanted": wanted, "missing": set()}
+    if not wanted:
+        return [], info
+    about_tests = bool(wanted & {stem(t) for t in TEST_TERMS})
+
+    # Per-file term bags, then document frequency for IDF.
+    bags = []
+    vocab: set[str] = set()
+    for rec in records:
+        file_terms = terms_of(rec["path"]) | terms_of(rec.get("domain", "")) | terms_of(rec.get("feature", ""))
+        for rt in rec.get("routes", []):
+            file_terms |= terms_of(f"{rt.get('uri', '')} {rt.get('name', '')} {rt.get('handler', '')}")
+        for t in rec.get("tables", []):
+            file_terms |= terms_of(t)
+        syms = []
+        for sym in rec.get("symbols", []):
+            name_terms = terms_of(sym.get("name", ""))
+            doc_terms = terms_of(sym.get("doc", ""))
+            body = terms_of(sym.get("terms", ""))
+            syms.append((sym, name_terms, doc_terms, body))
+            file_terms |= name_terms | doc_terms | body
+        bags.append((rec, file_terms, syms))
+        vocab |= file_terms
+    alts = {
+        t: {v for v in vocab if v == t or (len(t) >= 4 and len(v) >= 4 and (v.startswith(t) or t.startswith(v)))}
+        for t in wanted
+    }
+
+    def strength(term: str, bag: set[str]) -> float:
+        if term in bag:
+            return 1.0
+        return 0.7 if alts[term] & bag else 0.0
+
+    total = len(bags) or 1
+    df = {t: sum(1 for _, ft, _ in bags if alts[t] & ft) for t in wanted}
+    idf = {t: (math.log(1 + total / df[t]) if df[t] else 0.0) for t in wanted}
+    info["missing"] = {t for t in wanted if not df[t]}
+    whole = task.strip().lower()
+
+    ranked = []
+    for rec, file_terms, syms in bags:
+        hit_terms = {t for t in wanted if alts[t] & file_terms}
+        if not hit_terms:
+            continue
+        path_terms = terms_of(rec["path"]) | terms_of(rec.get("feature", ""))
+        score = sum(idf[t] * strength(t, file_terms) * (2.0 if strength(t, path_terms) else 1.0)
+                    for t in hit_terms)
+        scored_syms = []
+        for sym, name_terms, doc_terms, body in syms:
+            if sym.get("kind") == "prop":
+                continue
+            s = 0.0
+            for t in wanted:
+                s += idf[t] * max(3.0 * strength(t, name_terms), 1.0 * strength(t, doc_terms),
+                                  0.6 * strength(t, body))
+            if sym.get("name", "").lower() == whole:
+                s += 10.0
+            if s:
+                scored_syms.append((s, sym))
+        scored_syms.sort(key=lambda x: (-x[0], x[1].get("line", 0)))
+        # A type row only earns its tokens when none of its members matched.
+        members = {sym.get("class") for _, sym in scored_syms if sym["kind"] == "function"}
+        scored_syms = [(s, sym) for s, sym in scored_syms
+                       if sym["kind"] == "function" or sym["name"] not in members]
+        for rt in rec.get("routes", []):
+            rt_terms = terms_of(f"{rt.get('uri', '')} {rt.get('name', '')} {rt.get('handler', '')}")
+            s = sum(idf[t] * 2.0 * strength(t, rt_terms) for t in wanted)
+            if s:
+                scored_syms.append((s, {"kind": "route", "name": rt.get("uri", ""), **{
+                    k: rt[k] for k in ("method", "handler") if k in rt}}))
+        scored_syms.sort(key=lambda x: -x[0])
+        if scored_syms:
+            score += scored_syms[0][0] + 0.25 * sum(s for s, _ in scored_syms[1:4])
+        # Files covering more of the task's distinct terms beat single-word hits.
+        coverage = len(hit_terms) / len(wanted)
+        score *= coverage ** 1.5
+        if rec.get("responsibility") == "test" and not about_tests:
+            score *= 0.4
+        ranked.append((score, rec, scored_syms, coverage))
+    ranked.sort(key=lambda x: (-x[0], x[1]["path"]))
+    return ranked, info
+
+
+def symbol_table(records) -> dict[str, tuple[dict, dict]]:
+    table: dict[str, tuple[dict, dict]] = {}
+    for rec in records:
+        for sym in rec.get("symbols", []):
+            if sym["kind"] == "function" and sym.get("class"):
+                table.setdefault(f"{sym['class']}::{sym['name']}", (rec, sym))
+    return table
+
+
+def select_hits(ranked, limit: int, weak: bool):
+    """Keep only what earns its tokens: files near the top score, and per file
+    the symbols near its best one (more for the top file, fewer below it)."""
+    if not ranked:
+        return []
+    top_score = ranked[0][0]
+    max_files = 3 if weak else min(limit, 6)
+    chosen = []
+    for i, (score, rec, syms, coverage) in enumerate(ranked[:max_files]):
+        if i and score < 0.3 * top_score:
+            break
+        cap = 2 if weak else (4 if i == 0 else 2)
+        best = syms[0][0] if syms else 0
+        kept = [(s, sym) for s, sym in syms if s >= 0.35 * best][:cap]
+        chosen.append((score, rec, kept, coverage))
+    return chosen
+
+
+def find_header(verb: str, ranked, info, shown: int) -> tuple[str, bool]:
+    wanted, missing = info["wanted"], info["missing"]
+    best = max((c for _, _, _, c in ranked[:3]), default=0)
+    weak = len(wanted) >= 2 and best < 0.5
+    head = f"{verb} {' '.join(sorted(wanted))} — "
+    head += f"WEAK MATCH, top {shown} of {len(ranked)} files" if weak else f"top {shown} of {len(ranked)} matching files"
+    if missing:
+        head += f"; not in the index: {', '.join(sorted(missing))}"
+    if weak:
+        head += " — no file covers half the task's words; rephrase with the project's own terms (`ai-dev query brief`)"
+    return head, weak
+
+
+def cmd_find(records, task, limit, as_json):
+    """Which files and line ranges a task touches — read only these."""
+    ranked, info = rank(records, task)
+    wanted = info["wanted"]
+    if not wanted:
+        fail("describe the task with at least one identifier-like word (e.g. 'refund order')")
+    if not ranked:
+        fail(f"nothing in the index matches {sorted(wanted)} — try `ai-dev query brief` for the project's vocabulary")
+    _, weak = find_header("find", ranked, info, 0)
+    top = select_hits(ranked, limit, weak)
+    header, _ = find_header("find", ranked, info, len(top))
+    if as_json:
+        print(json.dumps({"weak": weak, "missing": sorted(info["missing"]), "files": [{
+            "path": rec["path"], "score": round(score, 2), "domain": rec.get("domain", ""),
+            "feature": rec.get("feature", ""), "responsibility": rec.get("responsibility", ""),
+            "symbols": [{k: v for k, v in sym.items() if k not in {"terms", "calls"}} for _, sym in syms],
+            "tested_by": rec.get("tested_by", []),
+        } for score, rec, syms, _ in top]}, ensure_ascii=False))
+        return
+    table = symbol_table(records)
+    shown_paths = {rec["path"] for _, rec, _, _ in top}
+
+    def render(doc: bool, sig: bool) -> list[str]:
+        rows = []
+        for index, (_, rec, syms, _) in enumerate(top):
+            where = rec["responsibility"] + (f", {rec['feature']}" if rec.get("feature") else "")
+            rows.append(f"{rec['path']}  ({where})")
+            stem_name = Path(rec["path"]).stem
+            ordered = sorted(syms, key=lambda x: (x[1]["kind"] == "route", x[1].get("line", 0)))
+            for _, sym in ordered:
+                if sym["kind"] == "route":
+                    row = f"  route {sym.get('method', '')} {sym['name']}"
+                    handler = str(sym.get("handler", ""))
+                    if handler and sig:
+                        row += f" -> {handler}"
+                        target = table.get(handler.rsplit("\\", 1)[-1].replace("@", "::"))
+                        if target and target[0]["path"] not in shown_paths:
+                            row += f"  [{target[0]['path']}:{span(target[1])}]"
+                    rows.append(row)
+                    continue
+                if sym["kind"] != "function":
+                    rows.append(f"  {span(sym)}  {sym['kind']} {sym['name']}")
+                    continue
+                owner = "" if sym.get("class", stem_name) == stem_name else f"{sym['class']}::"
+                row = f"  {span(sym)}  {owner}{sym['name']}{sym.get('sig', '()') if sig else ''}"
+                if doc and sym.get("doc"):
+                    row += f"  — {sym['doc'][:80]}"
+                rows.append(row)
+            # One hop down from the best hit: what it calls elsewhere in the project.
+            functions = [x for x in syms if x[1]["kind"] == "function"]
+            if index == 0 and sig and functions:
+                best = functions[0][1]
+                chain = []
+                for edge in best.get("calls", []):
+                    target = table.get(edge)
+                    if target and target[0]["path"] != rec["path"]:
+                        chain.append(f"{edge} [{target[0]['path']}:{span(target[1])}]")
+                if chain:
+                    rows.append(f"  {best['name']} calls: " + "; ".join(chain[:3]))
+            if doc and rec.get("tested_by"):
+                rows.append(f"  tests: {', '.join(rec['tested_by'][:2])}")
+        return rows
+
+    emit(header, render(True, True),
+         hint="add a distinctive word, or read one range with: ai-dev query snippet <Class::method>",
+         ladder=[("  [no docs]", render(False, True))], compact=render(False, False))
+
+
+COMMENT_LINE = re.compile(r"^\s*(//|#(?!\[)|/\*|\*)")
+
+
+def cmd_context(records, task, limit, as_json, root: Path, budget: int):
+    """`find` plus the source of the best-matching methods, packed into one budget.
+
+    Only function bodies are inlined (a class hit would be the whole file);
+    blank and comment-only lines are dropped (line numbers stay true);
+    everything that does not fit is listed as a range to read if still needed.
+    """
+    ranked, info = rank(records, task)
+    wanted = info["wanted"]
+    if not wanted:
+        fail("describe the task with at least one identifier-like word (e.g. 'refund order')")
+    if not ranked:
+        fail(f"nothing in the index matches {sorted(wanted)} — try `ai-dev query brief` for the project's vocabulary")
+    _, weak = find_header("context", ranked, info, 0)
+    top = select_hits(ranked, limit, weak)
+    header, _ = find_header("context", ranked, info, len(top))
+    hits = []
+    for fscore, rec, syms, _ in top:
+        for s, sym in syms:
+            hits.append((s + fscore * 0.5, rec, sym))
+    hits.sort(key=lambda h: -h[0])
+
+    limit_bytes = budget * TOKEN_BYTES
+    used = 0
+    out: list[str] = []
+    rest: list[str] = []
+    cache: dict[str, list[str]] = {}
+    shown = []
+    for _, rec, sym in hits:
+        loc = f"{rec['path']}:{span(sym)}"
+        owner = f"{sym['class']}::" if sym.get("class") else ""
+        if sym["kind"] == "route":
+            rest.append(f"  {rec['path']}  route {sym.get('method', '')} {sym['name']} -> {sym.get('handler', '')}")
+            continue
+        if sym["kind"] != "function" or not sym.get("end") or weak:
+            kind = "" if sym["kind"] == "function" else f"{sym['kind']} "
+            rest.append(f"  {loc}  {kind}{owner}{sym['name']}{sym.get('sig', '')}")
+            continue
+        if rec["path"] not in cache:
+            path = root / rec["path"]
+            try:
+                cache[rec["path"]] = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                cache[rec["path"]] = []
+        lines = cache[rec["path"]]
+        start, end = sym["line"], min(sym["end"], len(lines))
+        width = len(str(end))
+        block = [f"── {loc}  {owner}{sym['name']}"]
+        block += [f"{str(i).rjust(width)}| {lines[i - 1]}" for i in range(start, end + 1)
+                  if lines[i - 1].strip() and not COMMENT_LINE.match(lines[i - 1])]
+        size = sum(len(b) + 1 for b in block)
+        if not lines or used + size > limit_bytes:
+            rest.append(f"  {loc}  {owner}{sym['name']}{sym.get('sig', '')}")
+            continue
+        out += block
+        used += size
+        shown.append({"path": rec["path"], "start": start, "end": end, "symbol": f"{owner}{sym['name']}",
+                      "code": "\n".join(lines[start - 1:end])})
+    if as_json:
+        print(json.dumps({"terms": sorted(wanted), "weak": weak, "missing": sorted(info["missing"]),
+                          "code": shown, "more": rest}, ensure_ascii=False))
+        return
+    print(f"{header} — {len(shown)} bodies inlined (~{used // TOKEN_BYTES} of {budget} tokens)")
+    for line in out:
+        print(line)
+    if rest:
+        print("not inlined (read only if needed):")
+        for line in rest[:12]:
+            print(line)
+        if len(rest) > 12:
+            print(f"  … {len(rest) - 12} more — narrow the task wording")
+
+
+def load_stack(root: Path) -> dict:
+    try:
+        return json.loads((root / ".ai/project-index/manifest.json").read_text(encoding="utf-8")).get("stack", {})
+    except Exception:
+        return {}
+
+
+def cmd_brief(records, root, limit, as_json):
+    """The whole project on one screen — read once, instead of exploring."""
+    lines = indexer().build_brief({r["path"]: r for r in records}, load_stack(root), root.name,
+                                  max_features=max(limit, 14))
+    if as_json:
+        print(json.dumps({"lines": lines}, ensure_ascii=False))
+        return
+    lines.append('next: ai-dev query find "<task>" · feature <Entity> · api <Class> · snippet <Class::method>')
+    emit("", lines, hint="see one entity with: ai-dev query feature <Name>")
 
 
 def cmd_map(records, root, as_json):
-    manifest = {}
-    mpath = root / ".ai/project-index/manifest.json"
-    if mpath.exists():
-        try:
-            manifest = json.loads(mpath.read_text(encoding="utf-8"))
-        except Exception:
-            manifest = {}
-    stack = manifest.get("stack", {})
+    stack = load_stack(root)
     domains: dict[str, int] = {}
     for rec in records:
         domains[rec.get("domain", "?")] = domains.get(rec.get("domain", "?"), 0) + 1
+    features = sorted({r["feature"] for r in records if r.get("feature")})
     if as_json:
-        print(json.dumps({"stack": stack, "domains": domains}, ensure_ascii=False))
+        print(json.dumps({"stack": stack, "domains": domains, "features": features}, ensure_ascii=False))
         return
     labels = []
     for key in ("laravel", "livewire", "filament", "inertia", "blade", "symfony"):
@@ -425,24 +930,124 @@ def cmd_map(records, root, as_json):
         if stack.get(tool) and stack[tool] != "none":
             print(f"{tool}: {stack[tool]}")
     print("domains: " + ", ".join(f"{d}({n})" for d, n in sorted(domains.items())))
+    if features:
+        print("features: " + ", ".join(features[:30]) + (" …" if len(features) > 30 else ""))
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    variants = [pattern]
+    m = re.search(r"\{([^}]*)\}", pattern)
+    if m:
+        variants = [pattern[:m.start()] + alt + pattern[m.end():] for alt in m.group(1).split(",")]
+    parts = []
+    for pat in variants:
+        rx, i = "", 0
+        while i < len(pat):
+            if pat[i:i + 3] == "**/":
+                rx += "(?:.*/)?"
+                i += 3
+            elif pat[i:i + 2] == "**":
+                rx += ".*"
+                i += 2
+            elif pat[i] == "*":
+                rx += "[^/]*"
+                i += 1
+            elif pat[i] == "?":
+                rx += "[^/]"
+                i += 1
+            else:
+                rx += re.escape(pat[i])
+                i += 1
+        parts.append(rx)
+    return re.compile("^(?:" + "|".join(parts) + ")$")
+
+
+def split_globs(value: str) -> list[str]:
+    """Comma-separated globs, without splitting inside {a,b} alternations."""
+    out, depth, cur = [], 0, ""
+    for ch in value:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return [g.strip("\"'") for g in out if g.strip("\"'")]
+
+
+def cmd_rules(root: Path, target: str, as_json):
+    """Which .ai/rules files govern a path — read those, not the whole directory."""
+    base = root / ".ai/rules"
+    if not base.is_dir():
+        fail("no .ai/rules directory — run `ai-dev .` first")
+    always, matching = [], []
+    for path in sorted(base.rglob("*.mdc")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        meta: dict[str, str] = {}
+        m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+        if m:
+            for line in m.group(1).splitlines():
+                if ":" in line:
+                    k, _, v = line.partition(":")
+                    meta[k.strip()] = v.strip().strip("\"'")
+        rel = path.relative_to(base).as_posix()
+        entry = {"rule": f".ai/rules/{rel}", "description": meta.get("description", "")}
+        if meta.get("alwaysApply", "").lower() == "true":
+            always.append(entry)
+        elif target and any(glob_regex(g).match(target) for g in split_globs(meta.get("globs", ""))):
+            matching.append(entry)
+    if as_json:
+        print(json.dumps({"always": always, "matching": matching}, ensure_ascii=False))
+        return
+    rows = ["always on: " + ", ".join(e["rule"].removeprefix(".ai/rules/") for e in always)]
+    if matching:
+        rows.append(f"apply to {target}:")
+        rows += [f"  {e['rule']}" + (f"  — {e['description']}" if e["description"] else "") for e in matching]
+    elif target:
+        rows.append(f"no path-scoped rule matches {target}")
+    emit("", rows, hint="raise --budget", compact=[r.split("  — ")[0] for r in rows])
 
 
 def main() -> None:
+    global BUDGET
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=[
-        "symbol", "api", "snippet", "callers", "route", "hook", "file",
-        "domain", "table", "env", "map",
+        "brief", "find", "context", "feature", "api", "snippet", "impact", "callers", "symbol",
+        "route", "hook", "file", "domain", "table", "env", "rules", "map",
     ])
-    ap.add_argument("term", nargs="?", default="")
+    ap.add_argument("term", nargs="*", default=[])
     ap.add_argument("--project", default=".")
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--json", action="store_true", dest="as_json")
+    ap.add_argument("--budget", type=int, default=None,
+                    help=f"per-answer token ceiling (default {BUDGET}; context {CONTEXT_BUDGET}, brief {BRIEF_BUDGET})")
+    ap.add_argument("--no-refresh", action="store_true",
+                    help="answer from the index as it is on disk (skip the freshness check)")
     args = ap.parse_args()
+    args.term = " ".join(args.term).strip()
+    if args.budget:
+        BUDGET = max(50, args.budget)
 
     root = Path(args.project).resolve()
-    records = load_records(root)
+    if args.command == "rules":
+        cmd_rules(root, args.term, args.as_json)
+        return
+    records = load_records(root, fresh=not args.no_refresh)
     if args.command == "map":
         cmd_map(records, root, args.as_json)
+        return
+    if args.command == "brief":
+        if not args.budget:
+            BUDGET = BRIEF_BUDGET
+        cmd_brief(records, root, args.limit, args.as_json)
         return
     if not args.term:
         fail(f"usage: ai-dev-query {args.command} <term>")
@@ -450,13 +1055,17 @@ def main() -> None:
         "symbol": cmd_symbol,
         "api": cmd_api,
         "callers": cmd_callers,
+        "impact": cmd_impact,
         "snippet": lambda r, t, l, j: cmd_snippet(r, t, l, j, root),
         "route": lambda r, t, l, j: cmd_routes(r, t, l, j, wp=False),
         "hook": lambda r, t, l, j: cmd_routes(r, t, l, j, wp=True),
         "file": cmd_file,
-        "domain": cmd_domain,
+        "domain": lambda r, t, l, j: cmd_group(r, t, l, j, key="domain"),
+        "feature": lambda r, t, l, j: cmd_group(r, t, l, j, key="feature"),
         "table": cmd_table,
         "env": cmd_env,
+        "find": cmd_find,
+        "context": lambda r, t, l, j: cmd_context(r, t, l, j, root, args.budget or CONTEXT_BUDGET),
     }
     dispatch[args.command](records, args.term, args.limit, args.as_json)
 

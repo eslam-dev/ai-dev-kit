@@ -27,8 +27,10 @@ run_pipeline() { # $1=project dir
 
 # ---------------------------------------------------------------- laravel ---
 L="$WORK/laravel"
-mkdir -p "$L"/{app/Http/Controllers,app/Models,app/Livewire,app/Filament/Resources,app/Jobs,app/Listeners,app/Providers,database/migrations,routes,tests/Feature,resources/views}
+mkdir -p "$L"/{app/Http/Controllers,app/Models,app/Livewire,app/Filament/Resources,app/Jobs,app/Listeners,app/Providers,database/migrations,routes,tests/Feature,resources/views,public/js}
 touch "$L/artisan"
+echo '<h1>hi</h1>' > "$L/resources/views/welcome.blade.php"
+echo 'function vendorBundle(){}' > "$L/public/js/app.js"
 cat > "$L/composer.json" <<'EOF'
 {"require":{"php":"^8.2","laravel/framework":"^11.0","livewire/livewire":"^3.0","filament/filament":"^3.2","laravel/sanctum":"^4.0"},
  "require-dev":{"pestphp/pest":"^2.0","larastan/larastan":"^2.0","laravel/pint":"^1.0"},
@@ -55,8 +57,26 @@ namespace App\Http\Controllers;
 use App\Models\Order;
 class OrderController extends Controller
 {
+    public function __construct(private OrderService $orders) {}
     public function index() {}
-    public function refund(Order $order) {}
+    public function refund(Order $order) { return $this->orders->refund($order); }
+}
+EOF
+mkdir -p "$L/app/Services"
+cat > "$L/app/Services/OrderService.php" <<'EOF'
+<?php
+namespace App\Services;
+use App\Models\Order;
+class OrderService
+{
+    /**
+     * Issue a refund and release the reserved stock.
+     */
+    public function refund(Order $order): bool
+    {
+        $ledger = 'chargeback';
+        return true;
+    }
 }
 EOF
 cat > "$L/app/Models/Order.php" <<'EOF'
@@ -147,6 +167,48 @@ check "cursor rules is a symlink to .ai/rules"  "test -L '$L/.cursor/rules' && t
 check "adapters point at the shared rule set"   "grep -q '.ai/rules/' '$L/AGENTS.md' && grep -q '.ai/rules/' '$L/CLAUDE.md'"
 check "query symbol with line+owner"            "(cd '$L' && python3 '$BIN/ai-dev-query' symbol refund | grep -q 'OrderController)')"
 check "query table columns"                     "(cd '$L' && python3 '$BIN/ai-dev-query' table orders | grep -q 'status:string')"
+
+
+echo "== project understanding (features, brief, card)"
+QL="python3 $BIN/ai-dev-query --project $L"
+check "feature groups an entity across layers"  "$QL feature Order | grep -q 'OrderController.php' && $QL feature Order | grep -q 'OrderService.php' && $QL feature Order | grep -q 'create_orders_table'"
+check "feature lists routes and table columns"  "$QL feature Order | grep -q 'admin/orders/{order}/refund' && $QL feature Order | grep -q 'status:string'"
+check "brief names features, relations, entry"  "$QL brief | grep -q 'Order (' && $QL brief | grep -q 'hasMany OrderItem' && $QL brief | grep -q 'routes/web.php'"
+check "brief stays under its budget"            "test \"\$($QL brief | wc -c)\" -lt 2800"
+check "project card written into AGENTS.md"     "grep -q 'ai-dev-card:begin' '$L/AGENTS.md' && grep -q 'Order: ' '$L/AGENTS.md'"
+check "card sits outside the managed block"     "test \"\$(grep -n 'ai-dev-card:begin' '$L/AGENTS.md' | cut -d: -f1)\" -gt \"\$(grep -n 'ai-dev-kit:end' '$L/AGENTS.md' | cut -d: -f1)\""
+check "card holds no volatile counts"           "! sed -n '/ai-dev-card:begin/,/ai-dev-card:end/p' '$L/AGENTS.md' | grep -q '×'"
+check "CLAUDE.md imports AGENTS.md"             "grep -qx '@AGENTS.md' '$L/CLAUDE.md'"
+check "root blade file is not its own domain"   "! $QL map | grep -q 'welcome.blade'"
+check "laravel public/ assets are not indexed"  "! grep -q 'public/js/app.js' '$IDX/SYMBOLS.jsonl'"
+check "bulky maps are no longer generated"      "test ! -e '$IDX/FILES.md' && test ! -e '$IDX/RELATIONS.md' && test ! -d '$IDX/DOMAINS'"
+check "typed-property call resolves to a class" "grep -q 'OrderService::refund' '$IDX/SYMBOLS.jsonl'"
+check "callers are method-level with a line"    "$QL callers OrderService::refund | grep -q 'OrderController.php:[0-9]*  OrderController::refund'"
+check "impact joins callers, routes, tests"     "$QL impact OrderController::refund | grep -q 'admin/orders/{order}/refund' && $QL impact OrderController::refund | grep -q 'OrderControllerTest.php'"
+check "find follows handler into the service"   "$QL find refund order | grep -q 'refund calls: OrderService::refund'"
+check "find matches a word used only in a body" "$QL find chargeback ledger | grep -q 'OrderService.php'"
+check "find matches by shared prefix"           "$QL find refunding | grep -q 'OrderService.php'"
+check "find flags a weak match honestly"        "$QL find order invoice shipping warehouse | grep -q 'WEAK MATCH' && $QL find order invoice shipping warehouse | grep -q 'not in the index: .*invoice'"
+check "file brief prints the path once"         "test \"\$($QL file OrderService | grep -c 'OrderService.php')\" -eq 1"
+check "rules lists what applies to a path"      "$QL rules app/Http/Controllers/OrderController.php | grep -q '10-laravel/10-controllers.mdc' && $QL rules app/Http/Controllers/OrderController.php | grep -q 'always on: .*00-operating-principles'"
+check "model router is no longer always-on"     "grep -q 'alwaysApply: false' '$L/.ai/rules/00-core/05-agent-model-router.mdc'"
+check "plain run prints one status line"        "test \"\$(cd '$L' && '$BIN/ai-dev' . 2>/dev/null | grep -vc warning)\" -eq 1"
+check "bench reports accuracy and costs"        "(cd '$L' && '$BIN/ai-dev' bench | grep -q 'always-on context') && (cd '$L' && '$BIN/ai-dev' bench --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"find\"][\"tasks\"] >= 1')"
+
+# a query refreshes the index by itself: no manual `ai-dev .` after an edit
+cat > "$L/app/Services/ShippingService.php" <<'EOF'
+<?php
+namespace App\Services;
+class ShippingService
+{
+    public function dispatchParcel(int $orderId): void {}
+}
+EOF
+check "query sees a new file without ai-dev ."  "$QL symbol dispatchParcel | grep -q 'ShippingService.php'"
+check "--no-refresh answers from disk as-is"    "rm '$L/app/Services/ShippingService.php' && $QL symbol dispatchParcel --no-refresh | grep -q 'ShippingService.php'"
+check "next query drops the deleted file"       "! $QL symbol dispatchParcel"
+NOIDXQ="$WORK/noindex-query"; mkdir -p "$NOIDXQ"
+check "query never creates an index"            "! python3 '$BIN/ai-dev-query' --project '$NOIDXQ' map && test ! -e '$NOIDXQ/.ai'"
 
 # idempotency: second run writes nothing
 sleep 1.1
@@ -277,6 +339,12 @@ check "masking survives brace in comment"       "grep -q '\"name\":\"assertRefun
 check "call edges recorded"                     "grep -q 'RefundService::assertRefundable' '$D/.ai/project-index/SYMBOLS.jsonl'"
 check "callers resolves reverse edge"           "$Q callers assertRefundable | grep -q RefundService.php"
 check "snippet returns only the symbol range"   "test \"\$($Q snippet RefundService::refund | wc -l)\" -lt 18"
+check "find ranks the task's method with range" "$Q find refund an order | grep -q '  9-14  refund(Order'"
+check "find drops class row when a member hit"  "! $Q find refund order | grep -q 'class RefundService'"
+check "context inlines the method body"         "$Q context refund order | grep -q 'assertRefundable(\$order)'"
+check "context respects --budget"               "$Q context refund order --budget 20 | grep -q 'not inlined'"
+check "find with only stopwords fails cleanly"  "! $Q find the and of >/dev/null"
+check "symbol rows carry the end line"          "$Q symbol refund | grep -q 'RefundService.php:9-14'"
 
 # The token claim only means something on a realistically sized class.
 python3 - "$D/app/Services/BigService.php" <<'PYEOF'
@@ -418,10 +486,10 @@ printf '%s\n' \
  | python3 "$BIN/ai-dev-mcp" --project "$D" > "$MCP_OUT" 2>/dev/null || true
 check "initialize returns protocol + version"   "grep -q '\"protocolVersion\": \"2024-11-05\"' '$MCP_OUT'"
 check "notification produces no response"       "test \"\$(wc -l < '$MCP_OUT')\" -eq 4"
-check "tools/list advertises the fixed set"     "grep -q 'read_symbol' '$MCP_OUT' && grep -q 'find_callers' '$MCP_OUT'"
+check "tools/list advertises the fixed set"     "grep -q 'read_symbol' '$MCP_OUT' && grep -q 'find_callers' '$MCP_OUT' && grep -q 'task_context' '$MCP_OUT' && grep -q 'project_brief' '$MCP_OUT' && grep -q 'change_impact' '$MCP_OUT' && grep -q 'describe_feature' '$MCP_OUT' && grep -q 'rules_for' '$MCP_OUT'"
 check "tools/call returns index content"        "grep -q 'Refunds an order' '$MCP_OUT'"
 check "unknown tool returns JSON-RPC error"     "grep -q '\"code\": -32602' '$MCP_OUT'"
-check "server never writes to the project"      "test ! -e '$D/.ai/project-index/.mcp' && test -z \"\$(find '$D' -newer '$MCP_OUT' -type f 2>/dev/null)\""
+check "unchanged project: server writes nothing" "test ! -e '$D/.ai/project-index/.mcp' && test -z \"\$(find '$D' -newer '$MCP_OUT' -type f 2>/dev/null)\""
 
 # --------------------------------------------------------- legacy migration -
 if git -C "$ROOT" rev-parse --verify c3d15ac >/dev/null 2>&1; then

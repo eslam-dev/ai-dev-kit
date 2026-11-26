@@ -1,6 +1,6 @@
 ---
-description: Classify every task and route it to the smallest capable agent and model tier before execution
-alwaysApply: true
+description: Apply when delegating work or choosing an agent/model tier — classify the task and route it to the smallest capable agent
+alwaysApply: false
 ---
 # Agent and Model Router
 

@@ -42,9 +42,9 @@ alwaysApply: true
 ---
 # Project Navigation
 
-Run `ai-dev .` before broad exploration, then follow the tiered lookup ladder in `AGENTS.md` — `ai-dev query map`, then exact lookups (`symbol`/`route`/`hook`/`file`/`domain`/`table`/`env`), then `api`/`snippet`/`callers`, then the generated maps.
+Start from the project card in `AGENTS.md`, then `ai-dev query find "<task>"` — the files and line ranges the task touches; read only those. Use `feature`/`api`/`snippet`/`impact` instead of opening files, and `ai-dev query rules <path>` for the rules that apply to a file. The index refreshes itself.
 
-Never read a whole file to learn a signature or to see one method — that is what `api` and `snippet` are for. Open source only when you are about to change it; verify security, payments, authorization, and migrations directly in source; re-run `ai-dev .` after changes.
+Open source only when you are about to change it; verify security, payments, authorization, and migrations directly in source.
 """,
     "00-core/rule-maintenance.mdc": """---
 description: Keep project rules synchronized after meaningful code changes
@@ -54,7 +54,7 @@ alwaysApply: false
 # Rule Maintenance
 
 After meaningful code changes:
-1. refresh `.ai/project-index/`;
+1. re-read the project card (`ai-dev .` regenerates it);
 2. identify affected architectural concepts;
 3. update the smallest matching project rules;
 4. create a focused rule when none exists;
@@ -373,8 +373,6 @@ def main() -> None:
         domain_dir = rules / "65-domain" / safe
         domain_dir.mkdir(parents=True, exist_ok=True)
 
-        # Same sanitization the indexer applies to DOMAINS/*.md filenames.
-        domain_file = re.sub(r"[^A-Za-z0-9._-]+", "-", domain)
         domain_rule = domain_dir / "overview.mdc"
         if not domain_rule.exists():
             domain_rule.write_text(
@@ -384,7 +382,7 @@ alwaysApply: false
 ---
 # {domain} Domain
 
-Use `.ai/project-index/DOMAINS/{domain_file}.md` or the closest generated domain map as the navigation source.
+Use `ai-dev query domain {domain}` as the navigation source for this area.
 
 Maintain this rule with durable:
 - domain boundaries;

@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""ai-dev-bench — measure what the kit costs and saves on THIS project.
+
+  ai-dev bench [project]                 # token costs + `find` accuracy
+  ai-dev bench --tasks tasks.txt         # your own tasks: `task words => path/fragment`
+  ai-dev bench --sample 80 --json
+
+Reports, in estimated tokens (bytes/4):
+  - always-on context: AGENTS.md (protocol + project card) and alwaysApply rules;
+  - orientation: `brief` against the generated maps it replaces;
+  - lookups: an average whole-file read against `snippet` and `api`;
+  - `find` accuracy: for sampled methods, a task is built from the docblock
+    summary (or the name's words) and the method's file must come back.
+
+The generated tasks are derived from the index itself, so their accuracy is an
+upper bound and a regression signal, not a claim about arbitrary wording. Pass
+--tasks with real task descriptions for a number you can quote.
+
+Writes nothing to the project beyond the normal index refresh.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import re
+import sys
+from pathlib import Path
+
+GENERIC_METHODS = {
+    "index", "store", "show", "update", "destroy", "create", "edit", "handle", "render", "up",
+    "down", "boot", "register", "toarray", "rules", "authorize", "run", "definition", "mount",
+    "form", "table", "getpages", "getrelations", "messages", "casts", "failed", "via",
+}
+
+
+def load(name: str):
+    path = Path(__file__).resolve().parent / name
+    spec = importlib.util.spec_from_loader(
+        name.replace("-", "_"), importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+Q = load("ai-dev-query")
+
+
+def tok(n_bytes: int) -> int:
+    return n_bytes // 4
+
+
+def captured(fn, *args) -> str:
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            fn(*args)
+    except SystemExit:
+        pass
+    return buffer.getvalue()
+
+
+def always_on(root: Path) -> dict[str, int]:
+    out = {"agents": 0, "card": 0, "rules": 0}
+    agents = root / "AGENTS.md"
+    if agents.exists():
+        text = agents.read_text(encoding="utf-8", errors="replace")
+        out["agents"] = len(text.encode())
+        m = re.search(r"<!-- ai-dev-card:begin.*?<!-- ai-dev-card:end -->", text, re.DOTALL)
+        out["card"] = len(m.group(0).encode()) if m else 0
+    for path in (root / ".ai/rules").rglob("*.mdc") if (root / ".ai/rules").is_dir() else []:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        head = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+        if head and re.search(r"(?m)^alwaysApply:\s*true", head.group(1)):
+            out["rules"] += len(text.encode())
+    return out
+
+
+def generated_tasks(records, sample: int) -> list[tuple[str, str]]:
+    pool = []
+    for rec in sorted(records, key=lambda r: r["path"]):
+        if rec.get("responsibility") in {"test", "migr", "config"}:
+            continue
+        for sym in rec.get("symbols", []):
+            if sym["kind"] != "function" or sym.get("visibility", "public") != "public":
+                continue
+            name = sym["name"]
+            if name.startswith("__") or name.lower() in GENERIC_METHODS:
+                continue
+            doc = sym.get("doc", "").strip(" .")
+            words = [w for w in Q.TERM_SPLIT.split(name) if w]
+            if len(doc.split()) >= 3:
+                task = doc
+            elif len(words) >= 2:
+                task = " ".join(words + [w for w in Q.TERM_SPLIT.split(sym.get("class", "")) if w][:1])
+            else:
+                continue
+            pool.append((task, rec["path"]))
+    if len(pool) <= sample:
+        return pool
+    step = len(pool) / sample
+    return [pool[int(i * step)] for i in range(sample)]
+
+
+def read_tasks(path: Path) -> list[tuple[str, str]]:
+    tasks = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=>" in line and not line.lstrip().startswith("#"):
+            task, _, expect = line.partition("=>")
+            tasks.append((task.strip(), expect.strip()))
+    return tasks
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("project", nargs="?", default=".")
+    ap.add_argument("--tasks", help="file of `task words => expected path fragment` lines")
+    ap.add_argument("--sample", type=int, default=40, help="generated tasks to run (default 40)")
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args()
+
+    root = Path(args.project).resolve()
+    records = Q.load_records(root)
+    by_path = {r["path"]: r for r in records}
+
+    # ---- orientation ----
+    saved, Q.BUDGET = Q.BUDGET, Q.BRIEF_BUDGET
+    brief = len(captured(Q.cmd_brief, records, root, 20, False).encode())
+    Q.BUDGET = saved
+    index_dir = root / ".ai/project-index"
+    maps = sum((index_dir / n).stat().st_size for n in ("PROJECT_MAP.md", "ROUTES.md", "SCHEMA.md")
+               if (index_dir / n).exists())
+
+    # ---- lookups: whole file vs snippet vs api ----
+    file_bytes, snippet_bytes, api_bytes, n_lookups = 0, 0, 0, 0
+    classes = []
+    for rec in sorted(records, key=lambda r: r["path"]):
+        methods = [s for s in rec.get("symbols", []) if s["kind"] == "function" and s.get("class") and s.get("end")]
+        if len(methods) < 3:
+            continue
+        classes.append((rec, methods))
+    step = max(1, len(classes) // 25)
+    for rec, methods in classes[::step][:25]:
+        try:
+            size = (root / rec["path"]).stat().st_size
+        except OSError:
+            continue
+        sym = methods[len(methods) // 2]
+        file_bytes += size
+        snippet_bytes += len(captured(Q.cmd_snippet, records, f"{sym['class']}::{sym['name']}", 20, False, root).encode())
+        api_bytes += len(captured(Q.cmd_api, records, sym["class"], 20, False).encode())
+        n_lookups += 1
+
+    # ---- find accuracy ----
+    tasks = read_tasks(Path(args.tasks)) if args.tasks else generated_tasks(records, args.sample)
+    hit1 = hit3 = shown = weak = 0
+    answer_bytes = 0
+    misses = []
+    for task, expect in tasks:
+        ranked, info = Q.rank(records, task)
+        paths = [rec["path"] for _, rec, _, _ in ranked]
+        pos = next((i for i, p in enumerate(paths) if expect in p), None)
+        _, is_weak = Q.find_header("find", ranked, info, 0)
+        weak += is_weak
+        displayed = [rec["path"] for _, rec, _, _ in Q.select_hits(ranked, 20, is_weak)]
+        hit1 += pos == 0
+        hit3 += pos is not None and pos < 3
+        in_answer = any(expect in p for p in displayed)
+        shown += in_answer
+        if not in_answer:
+            misses.append({"task": task, "expected": expect, "rank": None if pos is None else pos + 1})
+        answer_bytes += len(captured(Q.cmd_find, records, task, 20, False).encode())
+
+    n = len(tasks) or 1
+    ao = always_on(root)
+    result = {
+        "project": root.name, "files": len(by_path),
+        "always_on_tokens": {"agents_md": tok(ao["agents"]), "of_which_card": tok(ao["card"]),
+                             "rules": tok(ao["rules"]), "total": tok(ao["agents"] + ao["rules"])},
+        "orientation_tokens": {"brief": tok(brief), "generated_maps": tok(maps)},
+        "lookup_tokens": {"samples": n_lookups,
+                          "whole_file": tok(file_bytes // max(1, n_lookups)),
+                          "snippet": tok(snippet_bytes // max(1, n_lookups)),
+                          "api": tok(api_bytes // max(1, n_lookups))},
+        "find": {"tasks": len(tasks), "source": "file" if args.tasks else "generated",
+                 "hit_at_1": round(hit1 / n, 3), "hit_at_3": round(hit3 / n, 3),
+                 "in_answer": round(shown / n, 3), "weak_flagged": weak,
+                 "avg_answer_tokens": tok(answer_bytes // n), "misses": misses[:10]},
+    }
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+        return
+
+    a, o, l, f = (result["always_on_tokens"], result["orientation_tokens"],
+                  result["lookup_tokens"], result["find"])
+    print(f"ai-dev bench — {root.name} ({len(by_path)} indexed files); tokens are bytes/4 estimates\n")
+    print("always-on context (every session)")
+    print(f"  AGENTS.md              ~{a['agents_md']:>5} tok  (project card: ~{a['of_which_card']})")
+    print(f"  alwaysApply rules      ~{a['rules']:>5} tok")
+    print(f"  total                  ~{a['total']:>5} tok")
+    print("orientation (once per session)")
+    print(f"  ai-dev query brief     ~{o['brief']:>5} tok")
+    print(f"  generated maps instead ~{o['generated_maps']:>5} tok  (PROJECT_MAP + ROUTES + SCHEMA)")
+    if l["samples"]:
+        pct = 100 - round(100 * l["snippet"] / max(1, l["whole_file"]))
+        print(f"lookups (average over {l['samples']} classes)")
+        print(f"  read the whole file    ~{l['whole_file']:>5} tok")
+        print(f"  snippet <Class::m>     ~{l['snippet']:>5} tok  (-{pct}%)")
+        print(f"  api <Class>            ~{l['api']:>5} tok")
+    if tasks:
+        kind = "your tasks" if args.tasks else "generated from docblocks/names — an upper bound"
+        print(f"find accuracy ({f['tasks']} tasks, {kind})")
+        print(f"  expected file ranked #1   {f['hit_at_1']:.0%}")
+        print(f"  expected file in top 3    {f['hit_at_3']:.0%}")
+        print(f"  expected file in answer   {f['in_answer']:.0%}")
+        print(f"  flagged WEAK MATCH        {f['weak_flagged']}")
+        print(f"  average answer           ~{f['avg_answer_tokens']} tok")
+        for miss in f["misses"][:5]:
+            where = f"ranked #{miss['rank']}" if miss["rank"] else "not ranked"
+            print(f"  miss: \"{miss['task'][:60]}\" -> {miss['expected']} ({where})")
+    else:
+        print("find accuracy: no tasks (no documented or multi-word public methods indexed)")
+
+
+if __name__ == "__main__":
+    main()

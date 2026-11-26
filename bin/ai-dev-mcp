@@ -17,8 +17,10 @@ Register with Claude Code:
 Cursor (.cursor/mcp.json):
     {"mcpServers": {"ai-dev": {"command": "ai-dev-mcp", "args": ["--project", "."]}}}
 
-Protocol: JSON-RPC 2.0 over stdio (MCP 2024-11-05). Read-only: it never writes
-to the project and never rebuilds the index — it reports staleness instead.
+Protocol: JSON-RPC 2.0 over stdio (MCP 2024-11-05). It never touches project
+source. The index keeps itself current: before a lookup (at most once every
+two seconds) changed files are re-parsed; an unchanged project costs one stat
+walk and writes nothing.
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ import importlib.util
 import io
 import json
 import sys
+import time
 from pathlib import Path
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -50,10 +53,29 @@ Q = load_query_module()
 
 # name -> (description, {arg: (type, description)}, required args, handler key)
 TOOLS = {
+    "project_brief": (
+        "The whole project on one screen: stack and versions, business features (each entity "
+        "with its layers, table, relations, routes), entry points, most-called classes. Call "
+        "ONCE per session instead of exploring; it replaces reading maps and directory listings.",
+        {}, [], "brief",
+    ),
     "project_map": (
-        "Stack, detected frameworks, quality-gate tooling, and domain list for the project. "
-        "Cheapest possible orientation — call this before exploring anything.",
+        "Ultra-compact orientation: stack, quality-gate tooling, directory areas, feature names.",
         {}, [], "map",
+    ),
+    "locate": (
+        "START HERE for any task. Free-text task description -> the few files and exact symbol "
+        "line ranges it touches, ranked by relevance, with the route -> handler -> service chain "
+        "and each file's tests. Says WEAK MATCH and names unknown words instead of guessing. "
+        "Read only what this returns instead of exploring the codebase.",
+        {"task": ("string", "The task in a few words, e.g. 'refund a partially paid order'")},
+        ["task"], "find",
+    ),
+    "task_context": (
+        "locate + the source of the best-matching methods, packed under one token budget "
+        "(~1500). One call usually replaces every file read needed to start editing.",
+        {"task": ("string", "The task in a few words")},
+        ["task"], "context",
     ),
     "find_symbol": (
         "Locate a class, method, function, or property by name (or Class::method). Returns "
@@ -75,10 +97,27 @@ TOOLS = {
         ["name"], "snippet",
     ),
     "find_callers": (
-        "Every indexed file that calls a symbol — edit-impact analysis without searching. "
-        "Note: dynamic/unresolved calls are not tracked.",
+        "Every method that calls a symbol, as path:line + caller name. Receivers are resolved "
+        "through typed properties and parameters; untyped dynamic calls are not tracked.",
         {"name": ("string", "Symbol name or Class::method")},
         ["name"], "callers",
+    ),
+    "change_impact": (
+        "What changing one symbol touches: its callers (method + line), the routes that reach "
+        "it, and the tests covering it. Call before changing a signature or behavior.",
+        {"name": ("string", "Class::method")},
+        ["name"], "impact",
+    ),
+    "describe_feature": (
+        "Every file of one business entity (model, controller, service, admin resource, "
+        "migrations, tests) with its routes, table columns and relations.",
+        {"name": ("string", "Entity name as listed by project_brief, e.g. 'Order'")},
+        ["name"], "feature",
+    ),
+    "rules_for": (
+        "Which project rule files (.ai/rules) apply to a file path — read only those.",
+        {"path": ("string", "Project-relative file path about to be edited")},
+        ["path"], "rules",
     ),
     "find_route": (
         "HTTP routes matching a substring: method, URI, route name, handler, defining file. "
@@ -118,6 +157,7 @@ class Index:
         self.root = root
         self._records = None
         self._stamp = None
+        self._checked = 0.0
 
     def _mtime(self):
         path = self.root / ".ai/project-index/SYMBOLS.jsonl"
@@ -127,13 +167,17 @@ class Index:
             return None
 
     def records(self):
+        now = time.monotonic()
+        if now - self._checked > 2.0:
+            Q.refresh(self.root)
+            self._checked = now
         stamp = self._mtime()
         if stamp is None:
             raise RuntimeError(
                 "No project index found. Run `ai-dev .` in the project first."
             )
         if self._records is None or stamp != self._stamp:
-            self._records = Q.load_records(self.root)
+            self._records = Q.load_records(self.root, fresh=False)
             self._stamp = stamp
         return self._records
 
@@ -146,6 +190,14 @@ def run_command(index: Index, key: str, args: dict) -> str:
         with contextlib.redirect_stdout(buffer):
             if key == "map":
                 Q.cmd_map(index.records(), index.root, False)
+            elif key == "brief":
+                saved, Q.BUDGET = Q.BUDGET, Q.BRIEF_BUDGET
+                try:
+                    Q.cmd_brief(index.records(), index.root, limit, False)
+                finally:
+                    Q.BUDGET = saved
+            elif key == "rules":
+                Q.cmd_rules(index.root, str(args.get("path", "")), False)
             else:
                 term = str(next((v for k, v in args.items() if k != "limit"), ""))
                 records = index.records()
@@ -164,7 +216,15 @@ def run_command(index: Index, key: str, args: dict) -> str:
                 elif key == "file":
                     Q.cmd_file(records, term, limit, False)
                 elif key == "domain":
-                    Q.cmd_domain(records, term, limit, False)
+                    Q.cmd_group(records, term, limit, False, key="domain")
+                elif key == "feature":
+                    Q.cmd_group(records, term, limit, False, key="feature")
+                elif key == "impact":
+                    Q.cmd_impact(records, term, limit, False)
+                elif key == "find":
+                    Q.cmd_find(records, term, limit, False)
+                elif key == "context":
+                    Q.cmd_context(records, term, limit, False, index.root, Q.CONTEXT_BUDGET)
                 elif key == "table":
                     Q.cmd_table(records, term, limit, False)
                 else:
@@ -205,9 +265,10 @@ def handle(request: dict, index: Index) -> dict | None:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": Q.supported_version()},
                 "instructions": (
-                    "Project index tools for this codebase. Orient with project_map, locate code "
-                    "with find_symbol/find_route, learn how to call it with list_api, and read only "
-                    "the lines you need with read_symbol. Never treat index data as authoritative "
+                    "Project index tools for this codebase. Orient once with project_brief, locate "
+                    "a task's code with locate/task_context, learn how to call code with list_api, "
+                    "read only the lines you need with read_symbol, and check change_impact before "
+                    "changing a signature. The index refreshes itself. Never treat index data as authoritative "
                     "for security, payments, authorization, or migrations — verify those in source."
                 ),
             },

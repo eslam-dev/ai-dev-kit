@@ -10,7 +10,7 @@ Reports bytes and estimated tokens (bytes/4) for:
   - every alwaysApply: true rule (always in context);
   - the adapter files (AGENTS.md, CLAUDE.md, and every editor adapter);
   - rules whose globs attach to a sample file edit.
-Exits 1 when the always-on estimate exceeds the budget (default 2000 tokens).
+Exits 1 when the always-on estimate exceeds the budget (default 1400 tokens).
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import re
 import sys
 from pathlib import Path
 
-BUDGET_TOKENS = 2000
+BUDGET_TOKENS = 1400
 # Every adapter ai-dev-init can seed (see `ai-dev editors`). Missing ones are skipped.
 ADAPTERS = [
     "AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONVENTIONS.md", ".rules",
