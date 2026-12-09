@@ -239,6 +239,41 @@ echo "$(cat "$ROOT/VERSION")" > "$L/.ai/kit-version"
 # spec scaffolding
 (cd "$L" && "$BIN/ai-dev" spec "Refund Flow" >/dev/null 2>&1)
 check "spec-lite scaffolded with slug+number"   "test -f '$L/.ai/specs/001-refund-flow/tasks.md'"
+check "spec status lists the draft"             "(cd '$L' && '$BIN/ai-dev' spec status) | grep -q '001-refund-flow  *draft  *tasks 0/'"
+check "verify ignores a spec not started"       "! (cd '$L' && '$BIN/ai-dev' verify) | grep -q '001-refund-flow'"
+sed -i.bak 's/^- \[ \] T001/- [x] T001/' "$L/.ai/specs/001-refund-flow/tasks.md" && rm -f "$L/.ai/specs/001-refund-flow/tasks.md.bak"
+check "verify blocks started spec with markers" "(cd '$L' && '$BIN/ai-dev' verify; true) | grep -q '001-refund-flow: 1 unresolved'"
+rm -rf "$L/.ai/specs"
+
+# Spec Kit: extension sync (only where the specify CLI is installed)
+if command -v specify >/dev/null 2>&1; then
+  K="$WORK/speckit"
+  mkdir -p "$K/.claude"
+  (cd "$K" && git init -q && "$BIN/ai-dev" spec init >/dev/null 2>&1)
+  check "spec init sets up Spec Kit"            "test -f '$K/.specify/templates/plan-template.md'"
+  check "ai-dev extension installed"            "test -f '$K/.specify/extensions/ai-dev/extension.yml'"
+  check "verify hook registered after implement" "grep -A3 'after_implement' '$K/.specify/extensions.yml' | grep -q 'speckit.ai-dev.verify'"
+  check "spec sync is idempotent"               "(cd '$K' && '$BIN/ai-dev' spec sync) | grep -q 'up to date'"
+  check "spec <slug> defers to Spec Kit"        "(cd '$K' && '$BIN/ai-dev' spec refunds) | grep -q 'speckit-specify' && test ! -d '$K/.ai/specs'"
+  rm -rf "$K/.specify/extensions/ai-dev"
+  run_pipeline "$K"
+  check "ai-dev . restores the extension"       "test -f '$K/.specify/extensions/ai-dev/extension.yml'"
+  K2="$WORK/speckit-late"   # project synced first, Spec Kit added afterwards
+  mkdir -p "$K2/.claude"
+  (cd "$K2" && git init -q)
+  run_pipeline "$K2"
+  (cd "$K2" && specify init --here --force --non-interactive --ignore-agent-tools --integration claude >/dev/null 2>&1)
+  run_pipeline "$K2"
+  check "Spec Kit added later is picked up"     "test -f '$K2/.specify/extensions/ai-dev/extension.yml'"
+  K3="$WORK/speckit-own-hooks"   # project with hand-written hooks: no silent first install
+  mkdir -p "$K3/.claude"
+  (cd "$K3" && git init -q && specify init --here --force --non-interactive --ignore-agent-tools --integration claude >/dev/null 2>&1)
+  printf '# team hooks\nhooks:\n  before_plan:\n    - extension: project-rules\n      command: speckit.load-rules\n      optional: false\n' > "$K3/.specify/extensions.yml"
+  run_pipeline "$K3"
+  check "own hooks file left untouched by ai-dev ." "grep -q '# team hooks' '$K3/.specify/extensions.yml' && test ! -d '$K3/.specify/extensions/ai-dev'"
+else
+  echo "== Spec Kit fixture skipped (specify not installed)"
+fi
 
 # ---------------------------------------------------------------- wp plugin -
 W="$WORK/wp-plugin"

@@ -64,6 +64,9 @@ token budget, and lints the kit's own content).
 | `ai-dev bench [--tasks FILE]` | Measures this project: always-on context cost, `brief` vs the maps, file read vs `snippet`/`api`, and `find` accuracy. |
 | `ai-dev verify [--gates]` | Completion gate: index checks, then optionally the project's own test/analyse/lint. Exit `0` clean, `1` blocking, `2` could not run. |
 | `ai-dev spec <slug>` | Scaffolds `.ai/specs/NNN-slug/{spec,plan,tasks}.md` for large (Tier L/XL) features. |
+| `ai-dev spec init` | Sets up GitHub Spec Kit (`specify init`) in the project and installs the kit's `ai-dev` extension. |
+| `ai-dev spec sync` | Installs or refreshes the `ai-dev` Spec Kit extension (also runs on every kit update). |
+| `ai-dev spec status` | Every spec, spec-lite and Spec Kit: tasks done/total and unresolved `[NEEDS CLARIFICATION]` markers. |
 | `ai-dev update [--force] [projects...]` | Manual refresh of kit-managed files; `--force` also overwrites locally modified seeded rules. |
 | `ai-dev editors` | Lists every editor adapter the kit can seed. |
 | `ai-dev . --editors=kilo,windsurf` | Seeds those editors' adapters and remembers the choice in `.ai/editors`. `--all-editors` seeds them all. |
@@ -391,6 +394,39 @@ scaffolds `.ai/specs/001-payment-refunds/{spec.md,plan.md,tasks.md}`: `[NEEDS CL
 markers force unknowns into one batched question round instead of silent assumptions; plan gates
 check simplicity and framework-direct usage; tasks use the `[ID] [P] [Story]` grammar with exact
 file paths and a blocking Foundational phase. Reserved for Tier L/XL work — small fixes skip it.
+
+`ai-dev spec status` lists every spec with its tasks done/total and unresolved markers, and
+`ai-dev verify` blocks when tasks are already checked while a `[NEEDS CLARIFICATION]` marker remains.
+
+## GitHub Spec Kit integration
+
+Spec-lite is three templates. For the full workflow — constitution, clarify, analyze, checklists,
+converge — use [GitHub Spec Kit](https://github.com/github/spec-kit) (`specify`), and let the kit
+supply what Spec Kit does not have: the facts about your codebase and a completion gate.
+
+```bash
+ai-dev spec init          # specify init for the detected agent + the ai-dev extension
+ai-dev spec init --integration claude
+```
+
+The kit ships a Spec Kit extension (`source/speckit/extension`, id `ai-dev`) that registers hooks on
+the core commands:
+
+| Hook | Command | What it does |
+|---|---|---|
+| before `/speckit-plan` | `speckit.ai-dev.ground` | The one lookup of a feature: the affected files, symbols, routes, tables, and callers from the index, plus exactly the rule files `ai-dev query rules` returns for those paths (never whole rule folders). Written once into the plan — its `Affected Surface` section and, where the template has one, its rules table. Tasks and implementation reuse it. |
+| after `/speckit-implement` | `speckit.ai-dev.verify` | One `ai-dev verify --gates` run — index checks, the project's test/analyse/lint, and the spec's open tasks and markers. |
+
+Two hooks, no more, by design: each replaces work the agent would otherwise repeat on every step
+(exploring files, re-reading rule folders, running the gate). A project that loads rules with its own
+per-step hook can drop it: this one does the same job once, from the index. The commands refer to the protocol in
+`AGENTS.md` rather than repeating it.
+
+Whenever a project has `.specify/`, every `ai-dev .` installs the extension if it is missing and
+refreshes it if the kit's copy changed — nothing to run by hand (`ai-dev spec sync` does the same on demand). It needs the `specify` CLI
+on PATH; without it the sync prints one notice and the rest of the pipeline is unaffected. In a
+Spec Kit project `ai-dev spec <slug>` points at `/speckit-specify` rather than scaffolding a second,
+competing spec tree (`--lite` forces spec-lite).
 
 ## Agents & skills
 

@@ -8,16 +8,17 @@ BACKUP="$CURSOR_HOME/ai-dev-kit-backup-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$CURSOR_HOME/agents" "$CURSOR_HOME/skills"
 
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/ai-dev-kit/bin"
-for cmd in ai-dev ai-dev-init ai-dev-project-index ai-dev-project-rules ai-dev-query ai-dev-mcp ai-dev-verify ai-dev-bench; do
+for cmd in ai-dev ai-dev-init ai-dev-project-index ai-dev-project-rules ai-dev-query ai-dev-mcp ai-dev-verify ai-dev-bench ai-dev-spec; do
   cp "$ROOT/bin/$cmd" "$HOME/.local/share/ai-dev-kit/bin/$cmd"
   chmod +x "$HOME/.local/share/ai-dev-kit/bin/$cmd"
   ln -sfn "$HOME/.local/share/ai-dev-kit/bin/$cmd" "$HOME/.local/bin/$cmd"
 done
 cp "$ROOT/VERSION" "$HOME/.local/share/ai-dev-kit/VERSION"
 
-rm -rf "$HOME/.local/share/ai-dev-kit/project-rules-optional" "$HOME/.local/share/ai-dev-kit/templates"
+rm -rf "$HOME/.local/share/ai-dev-kit/project-rules-optional" "$HOME/.local/share/ai-dev-kit/templates" "$HOME/.local/share/ai-dev-kit/speckit"
 cp -r "$ROOT/source/project-rules-optional" "$HOME/.local/share/ai-dev-kit/project-rules-optional"
 cp -r "$ROOT/source/templates" "$HOME/.local/share/ai-dev-kit/templates"
+cp -r "$ROOT/source/speckit" "$HOME/.local/share/ai-dev-kit/speckit"
 
 install_links() {
   local src_dir="$1" target_dir="$2" prefix="$3"
@@ -82,7 +83,7 @@ printf 'Every project gets its rules, agents, and index automatically the first 
 printf '\nInstalled:\n'
 printf '  Agents: %s/agents/ai-dev-*\n' "$CURSOR_HOME"
 printf '  Skills: %s/skills/ai-dev-*\n' "$CURSOR_HOME"
-printf "  Commands: ai-dev, ai-dev-init, ai-dev-project-index, ai-dev-project-rules, ai-dev-query, ai-dev-mcp, ai-dev-verify, ai-dev-bench\n"
+printf "  Commands: ai-dev, ai-dev-init, ai-dev-project-index, ai-dev-project-rules, ai-dev-query, ai-dev-mcp, ai-dev-verify, ai-dev-bench, ai-dev-spec\n"
 
 printf '\nIf you use Cursor: restart it to pick up the new agents/skills.\n'
 

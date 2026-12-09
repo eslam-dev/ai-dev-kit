@@ -22,4 +22,8 @@ This scaffolds `.ai/specs/NNN-slug/{spec.md,plan.md,tasks.md}`. Rules:
 - tasks.md uses `[ID] [P] [Story]` grammar with exact file paths; the Foundational phase blocks all story work; each story phase ends with an independently-testable checkpoint. `[P]` tasks can be delegated in parallel (`run-project-team` for XL).
 - On "done": re-read tasks.md, verify every checkbox against the codebase, append any gap as new tasks, and repeat until none remain.
 
+## Spec Kit projects
+
+When `.specify/` exists, GitHub Spec Kit owns the workflow (`/speckit-specify` → `/speckit-plan` → `/speckit-tasks` → `/speckit-implement`); never scaffold spec-lite beside it. Its `ai-dev` hooks already look up the index and load the applicable `.ai/rules` before planning, and run `ai-dev verify` after implementing, so do none of that by hand around those commands. `ai-dev spec status` lists every spec of either kind.
+
 Small/medium tasks skip spec-lite entirely — full ceremony on a small fix wastes more tokens than it saves.

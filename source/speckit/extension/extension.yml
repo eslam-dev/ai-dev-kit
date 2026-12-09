@@ -1,0 +1,39 @@
+schema_version: "1.0"
+
+extension:
+  id: ai-dev
+  name: "ai-dev-kit Project Intelligence"
+  version: "1.1.0"
+  description: "Grounds the plan in the ai-dev project index and the applicable .ai/rules, and gates implementation on `ai-dev verify`"
+  author: ai-dev-kit
+  license: MIT
+
+requires:
+  speckit_version: ">=0.14.4"
+  tools:
+    - name: ai-dev
+      required: false
+
+provides:
+  commands:
+    - name: speckit.ai-dev.ground
+      file: commands/speckit.ai-dev.ground.md
+      description: "Resolve the plan's affected surface and its applicable rules from the ai-dev index, once"
+    - name: speckit.ai-dev.verify
+      file: commands/speckit.ai-dev.verify.md
+      description: "Run the ai-dev completion gate once"
+
+hooks:
+  before_plan:
+    command: speckit.ai-dev.ground
+    optional: false
+    description: "Resolve the affected files and the rule files that apply to them, once"
+  after_implement:
+    command: speckit.ai-dev.verify
+    optional: false
+    description: "Completion gate: ai-dev verify must pass before the feature is done"
+
+tags:
+  - "index"
+  - "context"
+  - "verification"

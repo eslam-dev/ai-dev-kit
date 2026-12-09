@@ -177,8 +177,52 @@ def check_strict_mode(root: Path, records: list[dict], stack: dict) -> list[tupl
              "Run the `harden-runtime` skill to stage it.")]
 
 
+def check_specs(root: Path) -> list[tuple]:
+    """Specs whose implementation has started (a task is checked).
+
+    Building on an unanswered question is the failure spec-driven work exists
+    to prevent, so an unresolved marker is blocking once work has begun. Open
+    tasks of the active spec are a warning: work in progress is a normal state.
+    """
+    try:
+        import importlib.machinery
+        import importlib.util
+        path = Path(__file__).resolve().parent / "ai-dev-spec"
+        spec = importlib.util.spec_from_loader(
+            "ai_dev_spec", importlib.machinery.SourceFileLoader("ai_dev_spec", str(path)))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        specs = module.scan_specs(root)
+    except Exception:
+        return []
+    # Open tasks are reported for the active spec only (Spec Kit's current
+    # feature, else the newest spec-lite directory). Older specs keep stray
+    # unchecked boxes forever; warning about each on every run is pure noise.
+    active = ""
+    try:
+        active = json.loads((root / ".specify/feature.json").read_text(encoding="utf-8")).get(
+            "feature_directory", "").strip("/")
+    except Exception:
+        lite = [s["path"] for s in specs if s["path"].startswith(".ai/specs/")]
+        active = lite[-1] if lite else ""
+    out = []
+    for item in specs:
+        if not item["tasks_done"]:
+            continue
+        if item["clarifications"]:
+            out.append(("blocking", item["path"],
+                        f"{item['clarifications']} unresolved [NEEDS CLARIFICATION] marker(s) "
+                        "but tasks are already checked — resolve them with the user"))
+        open_tasks = item["tasks_total"] - item["tasks_done"]
+        if open_tasks and item["path"] == active:
+            out.append(("warning", item["path"],
+                        f"{open_tasks} of {item['tasks_total']} tasks still open"))
+    return out
+
+
 def run_index_checks(root: Path, records: list[dict], stack: dict) -> list[tuple]:
     findings: list[tuple] = []
+    findings += check_specs(root)
     findings += check_wp_rest(records, stack)
     findings += check_migration_down(root, records)
     findings += check_mass_assignment(root, records, stack)

@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.10.0
+
+**GitHub Spec Kit, joined to the index.** Spec Kit owns the workflow; the kit supplies the facts
+about the codebase and the completion gate. Until now the only link was a
+`.specify/memory/project-index.md` note that no Spec Kit command reads.
+
+- **`ai-dev` Spec Kit extension** (`source/speckit/extension`). Two hooks on the core commands,
+  each replacing repeated work rather than adding a step. `speckit.ai-dev.ground` before plan is the
+  one lookup of a feature: the affected surface from `ai-dev query`, plus exactly the rule files
+  `ai-dev query rules` returns for those paths, written once into the plan (its own rules table is
+  filled when the template has one); tasks and implement reuse it. `speckit.ai-dev.verify` after
+  implement is the single `ai-dev verify --gates` run. It replaces hand-written "load the rules
+  before every step" hooks, which re-read whole rule folders up to eight times per feature.
+- **A project's own hooks file is never rewritten silently.** When `.specify/extensions.yml` holds
+  hooks the project wrote itself, `ai-dev .` prints one notice and leaves it alone (Spec Kit
+  re-serialises the file on install, dropping comments); `ai-dev spec sync` installs on demand.
+- **`ai-dev spec init [--integration NAME]`** runs `specify init` for the detected coding agent and
+  installs the extension. **`ai-dev spec sync`** refreshes it; every `ai-dev .` does the same
+  whenever `.specify/` exists, so adopting Spec Kit later needs no extra step. A missing `specify` CLI is one notice,
+  never a failed pipeline.
+- **`ai-dev spec status [--json]`** — every spec (`.ai/specs/` and Spec Kit's `specs/`) with tasks
+  done/total and unresolved `[NEEDS CLARIFICATION]` markers.
+- **`ai-dev verify` checks specs.** Blocking when tasks are checked while a marker is unresolved;
+  a warning for open tasks in the active spec only (Spec Kit's current feature, else the newest
+  spec-lite directory), so finished-but-untidy old specs add no noise.
+- **`ai-dev spec <slug>`** in a Spec Kit project points at `/speckit-specify` instead of creating a
+  second spec tree; `--lite` forces spec-lite. The command moved from the `ai-dev` dispatcher to a
+  new `ai-dev-spec` executable (rerun `install.sh`).
+
+The extension carries no template preset on purpose: Spec Kit resolves preset templates with
+PyYAML from the system Python, so a preset would break `/speckit-plan` on machines without it.
+
 ## 1.9.0
 
 **Understand the project first, then pay less for every answer.** Measured on a 163-file

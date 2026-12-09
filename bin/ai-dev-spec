@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Spec-driven work for large (Tier L/XL) features.
+
+  ai-dev spec <slug> [project] [--lite]   scaffold .ai/specs/NNN-slug/{spec,plan,tasks}.md
+                                          (spec-lite). In a Spec Kit project it points at
+                                          /speckit-specify instead, unless --lite is given.
+  ai-dev spec init [project] [--integration NAME]
+                                          set up GitHub Spec Kit (`specify init`) in the
+                                          project and install the ai-dev extension.
+  ai-dev spec sync [project]              install or refresh the ai-dev Spec Kit extension
+                                          (index grounding hooks + the verify gate).
+  ai-dev spec status [project] [--json]   every spec: tasks done/total and unresolved
+                                          [NEEDS CLARIFICATION] markers.
+
+Spec Kit owns the workflow (constitution, specify, plan, tasks, implement); the
+kit owns the facts (project index, rules) and the completion gate. The extension
+is what joins them, so nothing here reimplements a Spec Kit command.
+"""
+from __future__ import annotations
+
+import filecmp
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+KIT_HOME = Path(os.environ.get("AI_DEV_KIT_HOME") or Path(__file__).resolve().parent.parent)
+EXTENSION_ID = "ai-dev"
+SPECIFY_INSTALL = "uv tool install specify-cli --from git+https://github.com/github/spec-kit.git"
+
+# Directory an editor creates for itself -> Spec Kit integration key.
+INTEGRATIONS = [
+    (".claude", "claude"), (".codex", "codex"), (".gemini", "gemini"),
+    (".kilocode", "kilocode"), (".clinerules", "cline"), (".trae", "trae"),
+    (".junie", "junie"), (".zed", "zed"), (".devin", "devin"),
+    (".cursor", "cursor-agent"), (".github", "copilot"),
+]
+
+MARKER = re.compile(r"\[NEEDS CLARIFICATION")
+TASK = re.compile(r"^\s*[-*] \[([ xX])\]")
+CODE_SPAN = re.compile(r"`[^`]*`")
+
+
+def kit_dir(*parts: str) -> Path | None:
+    """A kit resource in the installed layout or in a repo checkout."""
+    for base in (KIT_HOME, KIT_HOME / "source"):
+        path = base.joinpath(*parts)
+        if path.is_dir():
+            return path
+    return None
+
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+def count_markers(path: Path) -> int:
+    """Unresolved markers, ignoring the template's own instructions (blockquotes
+    and inline code), which mention the marker without being one."""
+    total = 0
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
+        if line.lstrip().startswith(">"):
+            continue
+        total += len(MARKER.findall(CODE_SPAN.sub("", line)))
+    return total
+
+
+def scan_specs(root: Path) -> list[dict]:
+    """Every spec directory: spec-lite under .ai/specs/, Spec Kit under specs/."""
+    bases = [root / ".ai/specs"]
+    if (root / ".specify").is_dir():
+        bases.append(root / "specs")
+    specs = []
+    for base in bases:
+        if not base.is_dir():
+            continue
+        for spec_dir in sorted(p for p in base.iterdir() if p.is_dir()):
+            if not (spec_dir / "spec.md").exists():
+                continue
+            done = total = 0
+            tasks = spec_dir / "tasks.md"
+            if tasks.exists():
+                for line in tasks.read_text(encoding="utf-8", errors="replace").splitlines():
+                    match = TASK.match(line)
+                    if match:
+                        total += 1
+                        done += match.group(1) != " "
+            specs.append({
+                "path": spec_dir.relative_to(root).as_posix(),
+                "tasks_done": done,
+                "tasks_total": total,
+                "clarifications": sum(count_markers(f) for f in sorted(spec_dir.glob("*.md"))),
+            })
+    return specs
+
+
+def state_of(spec: dict) -> str:
+    if spec["tasks_total"] and spec["tasks_done"] == spec["tasks_total"]:
+        return "done"
+    return "in progress" if spec["tasks_done"] else "draft"
+
+
+def cmd_status(root: Path, as_json: bool) -> int:
+    specs = scan_specs(root)
+    if as_json:
+        print(json.dumps([{**s, "state": state_of(s)} for s in specs], indent=1))
+        return 0
+    if not specs:
+        print("specs: none")
+        return 0
+    width = max(len(s["path"]) for s in specs)
+    for spec in specs:
+        line = f"{spec['path']:<{width}}  {state_of(spec):<11}  tasks {spec['tasks_done']}/{spec['tasks_total']}"
+        if spec["clarifications"]:
+            line += f"  NEEDS CLARIFICATION x{spec['clarifications']}"
+        print(line)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Spec Kit: init + sync
+# ---------------------------------------------------------------------------
+
+def run_specify(root: Path, *args: str) -> tuple[int, str]:
+    proc = subprocess.run(["specify", *args], cwd=root, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return proc.returncode, proc.stdout
+
+
+def extension_current(root: Path, source: Path) -> bool:
+    """True when the installed copy matches the kit's, file for file."""
+    installed = root / ".specify/extensions" / EXTENSION_ID
+    for src in source.rglob("*"):
+        if src.is_file():
+            dst = installed / src.relative_to(source)
+            if not dst.is_file() or not filecmp.cmp(src, dst, shallow=False):
+                return False
+    return True
+
+
+def has_own_hooks(root: Path) -> bool:
+    """A hooks file the project wrote itself and the extension is not part of yet.
+
+    Installing rewrites that file (Spec Kit re-serialises it, dropping comments)
+    and adds hooks beside the project's own, so the first install there is the
+    owner's call, not something a routine `ai-dev .` does.
+    """
+    try:
+        text = (root / ".specify/extensions.yml").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    owners = set(re.findall(r"^\s*-?\s*extension:\s*(\S+)", text, re.M))
+    return bool(owners) and EXTENSION_ID not in owners
+
+
+def cmd_sync(root: Path, quiet: bool) -> int:
+    """`quiet` is the `ai-dev .` pipeline: it must never fail a sync that has
+    nothing to do with Spec Kit, so every miss there is a notice, not an error."""
+    if not (root / ".specify").is_dir():
+        if not quiet:
+            print("no .specify/ here — run `ai-dev spec init` first", file=sys.stderr)
+        return 0 if quiet else 1
+    source = kit_dir("speckit", "extension")
+    if source is None:
+        print("notice: Spec Kit extension missing from the kit — rerun install.sh", file=sys.stderr)
+        return 0 if quiet else 1
+    if extension_current(root, source):
+        if not quiet:
+            print("Spec Kit extension ai-dev: up to date")
+        return 0
+    if quiet and has_own_hooks(root):
+        print("notice: .specify/extensions.yml already holds this project's own hooks — the ai-dev extension "
+              "was not added automatically; `ai-dev spec sync` adds it", file=sys.stderr)
+        return 0
+    if not shutil.which("specify"):
+        print(f"notice: .specify/ found but `specify` is not installed — the ai-dev extension was not synced ({SPECIFY_INSTALL})",
+              file=sys.stderr)
+        return 0 if quiet else 1
+    code, out = run_specify(root, "extension", "add", str(source), "--dev", "--force")
+    if code != 0:
+        print(f"warning: could not install the ai-dev Spec Kit extension:\n{out.strip()}", file=sys.stderr)
+        return 0 if quiet else 1
+    print("Spec Kit extension ai-dev: installed (hooks: index grounding before plan, `ai-dev verify` after implement)")
+    return 0
+
+
+def detect_integration(root: Path) -> list[str]:
+    found = []
+    for marker, key in INTEGRATIONS:
+        path = root / marker
+        if not path.exists():
+            continue
+        # The kit itself creates .cursor/ just for the rules symlink; that
+        # alone does not mean the project is worked on in Cursor.
+        if marker == ".cursor" and [p.name for p in path.iterdir()] == ["rules"]:
+            continue
+        found.append(key)
+    return found
+
+
+def cmd_init(root: Path, integration: str | None) -> int:
+    if not shutil.which("specify"):
+        print(f"`specify` (GitHub Spec Kit) is not installed. Install it with:\n  {SPECIFY_INSTALL}", file=sys.stderr)
+        return 1
+    if (root / ".specify").is_dir():
+        print("Spec Kit already initialized here")
+    else:
+        if not integration:
+            found = detect_integration(root)
+            if len(found) != 1:
+                seen = ", ".join(found) if found else "none detected"
+                print(f"cannot choose the coding agent ({seen}) — pass --integration NAME "
+                      "(`specify integration list` shows every name)", file=sys.stderr)
+                return 1
+            integration = found[0]
+        code, out = run_specify(root, "init", "--here", "--force", "--non-interactive",
+                                "--ignore-agent-tools", "--integration", integration)
+        if code != 0 or not (root / ".specify").is_dir():
+            print(out.strip(), file=sys.stderr)
+            print("specify init failed", file=sys.stderr)
+            return 1
+        print(f"Spec Kit initialized (integration: {integration})")
+    code = cmd_sync(root, quiet=False)
+    if code == 0:
+        print("Next: /speckit-constitution once, then /speckit-specify -> /speckit-plan -> /speckit-tasks -> /speckit-implement "
+              "(command prefix depends on the agent). Run `ai-dev .` to seed the Spec Kit adapter.")
+    return code
+
+
+# ---------------------------------------------------------------------------
+# spec-lite scaffold
+# ---------------------------------------------------------------------------
+
+def cmd_scaffold(root: Path, raw_slug: str, lite: bool) -> int:
+    if (root / ".specify").is_dir() and not lite:
+        print("This project uses Spec Kit — start the feature with /speckit-specify <description> "
+              "(the ai-dev extension grounds it in the index). `ai-dev spec <slug> --lite` forces spec-lite.")
+        return 0
+    slug = re.sub(r"[^a-z0-9-]", "", raw_slug.lower().replace(" ", "-"))
+    if not slug:
+        print("usage: ai-dev spec <slug> [project]", file=sys.stderr)
+        return 1
+    templates = kit_dir("templates", "specs")
+    if templates is None:
+        print("spec templates missing — rerun install.sh", file=sys.stderr)
+        return 1
+    numbers = [int(p.name[:3]) for p in (root / ".ai/specs").glob("[0-9][0-9][0-9]-*")]
+    target = root / ".ai/specs" / f"{max(numbers, default=0) + 1:03d}-{slug}"
+    target.mkdir(parents=True)
+    for name in ("spec.md", "plan.md", "tasks.md"):
+        body = (templates / name).read_text(encoding="utf-8")
+        (target / name).write_text(body.replace("{{SLUG}}", slug), encoding="utf-8")
+    print(f"Spec scaffolded: {target}")
+    print("Order: spec.md (resolve every [NEEDS CLARIFICATION]) -> plan.md -> tasks.md -> implement.")
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if args else 1
+    flags = [a for a in args if a.startswith("--")]
+    words = [a for a in args if not a.startswith("--")]
+    integration = None
+    if "--integration" in args:  # `--integration NAME` (space form)
+        idx = args.index("--integration")
+        if idx + 1 < len(args):
+            integration = args[idx + 1]
+            words.remove(integration)
+    for flag in flags:
+        if flag.startswith("--integration="):
+            integration = flag.split("=", 1)[1]
+    command = words[0] if words else ""
+    root = Path(words[1] if len(words) > 1 else ".").resolve()
+    if not root.is_dir():
+        print(f"not a directory: {root}", file=sys.stderr)
+        return 1
+    if command == "status":
+        return cmd_status(root, "--json" in flags)
+    if command == "sync":
+        return cmd_sync(root, "--quiet" in flags)
+    if command == "init":
+        return cmd_init(root, integration)
+    return cmd_scaffold(root, command, "--lite" in flags)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

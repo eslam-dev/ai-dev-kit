@@ -11,6 +11,9 @@ set -euo pipefail
 # ai-dev query <subcmd> [...]      exact index lookups (see ai-dev-query -h).
 # ai-dev verify [--gates]          completion gate: index checks, then the
 #                                  project's own composer test/analyse/lint.
+# ai-dev spec <slug>|init|sync|status
+#                                  spec-lite scaffold; Spec Kit setup, extension
+#                                  sync, and per-spec task/clarification status.
 # ai-dev bench [project]           measure this project: tokens per answer,
 #                                  `find` accuracy, always-on context cost.
 #
@@ -93,6 +96,11 @@ run_pipeline() {  # $1=project  $2=plain|update  $3=""|--force
     ai-dev-project-index "$project" $INDEX_FLAGS
     quiet_run ai-dev-project-rules "$project"
   fi
+  # Spec Kit project (.specify/ exists): keep the ai-dev extension (index
+  # grounding hooks and the verify gate) installed and in step with the kit.
+  # Runs on every sync, so a project that adopts Spec Kit later is picked up
+  # without a kit update; a no-op file compare otherwise. Never fails the pipeline.
+  ai-dev-spec sync "$project" --quiet || true
   # Stamp only after the full pipeline succeeded (set -e aborts earlier
   # otherwise), so a failed update retries on the next run. Never write an
   # "unknown" stamp and never move a newer stamp backwards automatically.
@@ -127,34 +135,11 @@ if [ "${1:-}" = "editors" ]; then
   exec ai-dev-init --list-editors
 fi
 
-# ---- ai-dev spec <slug> [project] : scaffold a spec-lite feature dir ----
-# For Tier L/XL work: .ai/specs/NNN-slug/{spec.md,plan.md,tasks.md} with
-# [NEEDS CLARIFICATION] markers and the [ID] [P] [Story] task grammar.
+# ---- ai-dev spec <slug>|init|sync|status : spec-driven work ----
+# Spec-lite scaffolding, plus GitHub Spec Kit setup and the ai-dev extension.
 if [ "${1:-}" = "spec" ]; then
   shift
-  SLUG="${1:-}"
-  [ -z "$SLUG" ] && { echo "usage: ai-dev spec <slug> [project]" >&2; exit 1; }
-  PROJECT="${2:-.}"
-  SLUG="$(printf '%s' "$SLUG" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9-')"
-  TPL="$KIT_HOME/templates/specs"
-  [ -d "$TPL" ] || TPL="$KIT_HOME/source/templates/specs"
-  [ -d "$TPL" ] || { echo "spec templates missing — rerun install.sh" >&2; exit 1; }
-  NEXT=1
-  if [ -d "$PROJECT/.ai/specs" ]; then
-    for d in "$PROJECT/.ai/specs"/[0-9][0-9][0-9]-*; do
-      [ -e "$d" ] || continue
-      n="$(basename "$d" | cut -c1-3 | sed 's/^0*//')"
-      [ "$n" -ge "$NEXT" ] && NEXT=$((n + 1))
-    done
-  fi
-  DIR="$PROJECT/.ai/specs/$(printf '%03d' "$NEXT")-$SLUG"
-  mkdir -p "$DIR"
-  for f in spec.md plan.md tasks.md; do
-    sed "s/{{SLUG}}/$SLUG/g" "$TPL/$f" > "$DIR/$f"
-  done
-  echo "Spec scaffolded: $DIR"
-  echo "Order: spec.md (resolve every [NEEDS CLARIFICATION]) -> plan.md -> tasks.md -> implement."
-  exit 0
+  exec ai-dev-spec "$@"
 fi
 
 # ---- ai-dev update [--force] [--full] [projects...] ----
